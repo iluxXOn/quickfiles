@@ -1,0 +1,13 @@
+# Caddy сам получает и продлевает HTTPS-сертификат Let's Encrypt для {$DOMAIN}.
+# Если DOMAIN=:80 — работает по обычному HTTP (без шифрования).
+{$DOMAIN} {
+	@compressible path / /static/* /api/*
+	encode @compressible zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	reverse_proxy vault:8000
+}

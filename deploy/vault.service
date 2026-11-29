@@ -1,0 +1,24 @@
+# Вариант без Docker. Установка — см. README, раздел «Без Docker».
+[Unit]
+Description=vault file server
+After=network.target
+
+[Service]
+User=vault
+Group=vault
+WorkingDirectory=/opt/vault
+EnvironmentFile=/opt/vault/.env
+Environment=VAULT_FILES_DIR=/opt/vault/files
+ExecStart=/opt/vault/venv/bin/gunicorn --workers 1 --threads 16 --bind 127.0.0.1:8000 --access-logfile - --no-control-socket app:app
+Restart=on-failure
+
+# песочница systemd
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/opt/vault
+
+[Install]
+WantedBy=multi-user.target

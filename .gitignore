@@ -1,0 +1,8 @@
+.env
+.env.tmp
+files/*
+!files/.gitkeep
+venv/
+.venv/
+__pycache__/
+*.pyc

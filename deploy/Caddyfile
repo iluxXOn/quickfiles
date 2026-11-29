@@ -1,0 +1,10 @@
+# Для варианта без Docker: /etc/caddy/Caddyfile  (замените домен на свой)
+files.example.com {
+	@compressible path / /static/* /api/*
+	encode @compressible zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:8000
+}

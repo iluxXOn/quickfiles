@@ -1,0 +1,33 @@
+# Запуск:  python3 vaultctl.py init  &&  docker compose up -d --build
+services:
+  vault:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      VAULT_FILES_DIR: /files
+      VAULT_TRUST_PROXY: "1"
+    volumes:
+      - ./files:/files:ro          # файлы доступны приложению только на чтение
+    expose:
+      - "8000"                     # наружу не публикуется — только через Caddy
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - vault
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?run python3 vaultctl.py init first}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data           # тут хранятся TLS-сертификаты
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

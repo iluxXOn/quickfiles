@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, interactive-widget=resizes-content">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0c0c0c">
+  <title>vault</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/term.js" defer></script>
+</head>
+<body>
+  <main id="term" aria-label="Terminal">
+    <div id="out" role="log" aria-live="polite"></div>
+    <div id="line" hidden>
+      <span id="prompt"></span><span id="fake-cursor" class="fake-cursor" hidden></span><input id="cmd" type="text"
+        autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+        enterkeyhint="enter" aria-label="Command input">
+    </div>
+  </main>
+  <noscript><p class="noscript">vault: this terminal needs JavaScript.</p></noscript>
+</body>
+</html>
