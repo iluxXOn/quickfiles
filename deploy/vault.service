@@ -1,24 +1,26 @@
 # Вариант без Docker. Установка — см. README, раздел «Без Docker».
 [Unit]
-Description=vault file server
+Description=quickfiles (vault) file server
 After=network.target
 
 [Service]
 User=vault
 Group=vault
-WorkingDirectory=/opt/vault
-EnvironmentFile=/opt/vault/.env
-Environment=VAULT_FILES_DIR=/opt/vault/files
-ExecStart=/opt/vault/venv/bin/gunicorn --workers 1 --threads 16 --bind 127.0.0.1:8000 --access-logfile - --no-control-socket app:app
+WorkingDirectory=/opt/quickfiles
+EnvironmentFile=/opt/quickfiles/.env
+Environment=VAULT_FILES_DIR=/opt/quickfiles/files
+Environment=VAULT_DATA_DIR=/opt/quickfiles/data
+ExecStart=/opt/quickfiles/venv/bin/gunicorn --workers 1 --threads 16 --bind 127.0.0.1:8000 --access-logfile - --no-control-socket app:app
 Restart=on-failure
 
-# песочница systemd
+# песочница systemd: писать можно только в files/ и data/
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadOnlyPaths=/opt/vault
+ReadOnlyPaths=/opt/quickfiles
+ReadWritePaths=/opt/quickfiles/files /opt/quickfiles/data
 
 [Install]
 WantedBy=multi-user.target

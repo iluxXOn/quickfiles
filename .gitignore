@@ -2,6 +2,7 @@
 .env.tmp
 files/*
 !files/.gitkeep
+data/
 venv/
 .venv/
 __pycache__/

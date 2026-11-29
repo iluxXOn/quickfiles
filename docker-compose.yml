@@ -3,14 +3,27 @@ services:
   vault:
     build: .
     restart: unless-stopped
+    # работает от имени владельца папки проекта (VAULT_UID/GID пишет vaultctl.py init),
+    # поэтому файлы, залитые по scp и через сайт, имеют одного владельца
+    user: "${VAULT_UID:-10001}:${VAULT_GID:-10001}"
     env_file: .env
     environment:
       VAULT_FILES_DIR: /files
+      VAULT_DATA_DIR: /data
       VAULT_TRUST_PROXY: "1"
     volumes:
-      - ./files:/files:ro          # файлы доступны приложению только на чтение
+      - ./files:/files             # ваши файлы
+      - ./data:/data               # пользователи (SQLite)
     expose:
       - "8000"                     # наружу не публикуется — только через Caddy
+    # песочница: файловая система контейнера только для чтения, никаких capabilities
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   caddy:
     image: caddy:2

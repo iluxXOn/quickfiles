@@ -160,6 +160,42 @@ a.nm:hover, a.nm:focus-visible, button.cmdlink:hover, button.cmdlink:focus-visib
 /* help */
 .help { display: grid; grid-template-columns: max-content 1fr; column-gap: 3ch; margin: 2px 0 2px 2ch; }
 .help > span { white-space: pre-wrap; }
+.help > .help-title { grid-column: 1 / -1; margin: 4px 0 0 -2ch; }
+
+/* таблицы: users, df */
+.tbl {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 4), max-content);
+  column-gap: 3ch;
+  overflow-x: auto;
+}
+.tbl > span { white-space: pre; }
+
+/* прогресс загрузки */
+.prog > span { white-space: pre-wrap; }
+
+/* перетаскивание файлов */
+#drop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.72);
+  pointer-events: none;
+}
+.drop-box {
+  max-width: 100%;
+  padding: 28px 32px;
+  border: 2px dashed var(--ok);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--ok);
+  font-weight: 700;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
 
 .noscript { padding: 16px; }
 
@@ -170,6 +206,7 @@ a.nm:hover, a.nm:focus-visible, button.cmdlink:hover, button.cmdlink:focus-visib
   .ls-long > .col-mode { display: none; }
   .help { grid-template-columns: 1fr; margin-left: 1ch; }
   .help > .help-desc { margin: 0 0 4px 2ch; }
+  .help > .help-title { margin-left: -1ch; }
 }
 
 @media (prefers-reduced-motion: reduce) {

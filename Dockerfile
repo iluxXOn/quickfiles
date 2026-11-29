@@ -2,7 +2,8 @@ FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    VAULT_FILES_DIR=/files
+    VAULT_FILES_DIR=/files \
+    VAULT_DATA_DIR=/data
 
 WORKDIR /app
 COPY requirements.txt .
@@ -11,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py vaultctl.py ./
 COPY static ./static
 
-# приложение работает не от root
+# по умолчанию не root; docker-compose задаёт пользователя через VAULT_UID/VAULT_GID
 RUN useradd --system --uid 10001 --no-create-home vault
 USER vault
 

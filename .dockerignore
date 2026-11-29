@@ -2,8 +2,10 @@
 .env.*
 !.env.example
 files/
+data/
 venv/
 .venv/
 __pycache__/
 *.pyc
 .git/
+docs/

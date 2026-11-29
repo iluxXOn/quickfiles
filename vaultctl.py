@@ -1,20 +1,33 @@
 #!/usr/bin/env python3
-"""vault — утилита настройки. Использует только стандартную библиотеку Python,
-поэтому её можно запускать прямо на сервере, без установки зависимостей.
+"""vault — настройка и управление пользователями.
 
-  python3 vaultctl.py init     первичная настройка: домен, пароль, секретный ключ -> .env
-  python3 vaultctl.py passwd   сменить пароль (все открытые сессии станут недействительны)
-  python3 vaultctl.py hash     просто вывести хеш пароля (для ручной настройки)
+Использует только стандартную библиотеку Python, поэтому запускается прямо на сервере
+без установки зависимостей (python3 есть в Debian из коробки).
 
-Если stdin не терминал, пароль читается одной строкой из stdin:
-  echo 'my-password' | python3 vaultctl.py passwd
+  python3 vaultctl.py init                          первичная настройка: домен + администратор
+  python3 vaultctl.py users                         список пользователей
+  python3 vaultctl.py useradd [-p ПРАВА] [-d ПАПКА] ИМЯ
+  python3 vaultctl.py usermod [-p ПРАВА] [-d ПАПКА] ИМЯ
+  python3 vaultctl.py passwd ИМЯ                    задать пароль (например, если забыли)
+  python3 vaultctl.py userdel ИМЯ
+  python3 vaultctl.py fixperms                      вернуть правильного владельца files/ и data/
+
+Права — буквы:  r скачивание · w загрузка и создание папок · d удаление и переименование
+                a администратор (= все права + управление пользователями)
+  useradd -p r anna          только скачивание
+  useradd -p rw bob          скачивание и загрузка, без удаления
+  useradd -p w -d inbox ivan только загрузка, и видит лишь папку files/inbox
 """
+import argparse
 import getpass
 import hashlib
 import hmac
 import os
+import re
 import secrets
+import sqlite3
 import sys
+import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -24,12 +37,29 @@ ENV_FILE = BASE_DIR / ".env"
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 MIN_PASSWORD_LEN = 8
 
+PERMS = "rwda"
+PERM_NAMES = {"r": "download", "w": "upload", "d": "delete", "a": "admin"}
+PERM_ALIASES = {"read": "r", "download": "r", "write": "w", "upload": "w",
+                "delete": "d", "modify": "d", "admin": "a", "all": "a"}
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+
+
+def files_dir() -> Path:
+    return Path(os.environ.get("VAULT_FILES_DIR") or BASE_DIR / "files")
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("VAULT_DATA_DIR") or BASE_DIR / "data")
+
+
+def db_path() -> Path:
+    return data_dir() / "vault.db"
+
 
 # ---------------------------------------------------------------- пароли --
 
 def hash_password(password: str) -> str:
-    """Формат без символа '$', чтобы значение безопасно жило в .env
-    (docker compose и systemd его не интерполируют)."""
+    """Формат без символа '$', чтобы значение безопасно жило в .env и БД."""
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(password.encode(), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=32)
     return f"scrypt:{SCRYPT_N}:{SCRYPT_R}:{SCRYPT_P}:{salt.hex()}:{dk.hex()}"
@@ -49,6 +79,153 @@ def verify_password(password: str, stored: str) -> bool:
         return hmac.compare_digest(calc, expected)
     except (ValueError, TypeError):
         return False
+
+
+# ------------------------------------------------------------ валидация --
+
+def parse_perms(text: str) -> str:
+    """'rw', 'r-d-', 'download,upload', 'admin' -> нормализованная строка из букв rwda."""
+    found = set()
+    for token in re.split(r"[\s,+]+", (text or "").strip().lower()):
+        if not token:
+            continue
+        if token in PERM_ALIASES:
+            found.add(PERM_ALIASES[token])
+            continue
+        for ch in token:
+            if ch in PERMS:
+                found.add(ch)
+            elif ch != "-":
+                raise ValueError(f"unknown permission '{ch}' (use r, w, d, a)")
+    if "a" in found:
+        found = set(PERMS)
+    if not found & {"r", "w"}:
+        raise ValueError("a user needs at least r (download) or w (upload)")
+    return "".join(c for c in PERMS if c in found)
+
+
+def fmt_perms(perms: str) -> str:
+    return "".join(c if c in perms else "-" for c in PERMS)
+
+
+def check_username(name: str) -> str:
+    name = (name or "").strip().lower()
+    if not USERNAME_RE.match(name):
+        raise ValueError("invalid user name: use a-z, 0-9, _ . - (up to 32 chars, starts with a letter)")
+    return name
+
+
+def check_password(password: str) -> None:
+    if len(password) < MIN_PASSWORD_LEN:
+        raise ValueError(f"password is too short (min {MIN_PASSWORD_LEN} characters)")
+    if len(password) > 1024:
+        raise ValueError("password is too long")
+
+
+def norm_home(home: str) -> str:
+    """Домашняя папка пользователя относительно files/. '' — доступ ко всему хранилищу."""
+    parts = [p for p in (home or "").replace("\\", "/").split("/") if p not in ("", ".")]
+    if parts and parts[0] == "~":
+        parts = parts[1:]
+    for p in parts:
+        if p == ".." or p.startswith(".") or "\x00" in p:
+            raise ValueError(f"invalid home folder: {home}")
+    return "/".join(parts)
+
+
+# ------------------------------------------------------------ база данных --
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    pw          TEXT    NOT NULL,
+    perms       TEXT    NOT NULL,
+    home        TEXT    NOT NULL DEFAULT '',
+    ver         INTEGER NOT NULL DEFAULT 1,     -- растёт при смене пароля: старые сессии гаснут
+    created     INTEGER NOT NULL,
+    last_login  INTEGER,
+    last_ip     TEXT
+);
+"""
+
+
+def open_db(path=None, create: bool = False) -> sqlite3.Connection:
+    path = Path(path or db_path())
+    existed = path.exists()
+    if not create and not existed:
+        raise FileNotFoundError(f"database not found: {path} (run: python3 vaultctl.py init)")
+    con = sqlite3.connect(str(path), timeout=15, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout = 15000")
+    if create:
+        con.executescript(SCHEMA)
+        if not existed:
+            os.chmod(path, 0o600)  # в базе хеши паролей — читать её может только владелец
+    return con
+
+
+def get_user(con, name: str):
+    return con.execute("SELECT * FROM users WHERE name = ?", (name,)).fetchone()
+
+
+def get_user_by_id(con, uid: int):
+    return con.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+
+
+def list_users(con):
+    return con.execute("SELECT * FROM users ORDER BY name").fetchall()
+
+
+def admin_count(con) -> int:
+    return con.execute("SELECT COUNT(*) FROM users WHERE perms LIKE '%a%'").fetchone()[0]
+
+
+def create_user(con, name: str, password: str, perms: str = "r", home: str = ""):
+    name = check_username(name)
+    check_password(password)
+    perms = parse_perms(perms)
+    home = norm_home(home)
+    try:
+        con.execute("INSERT INTO users (name, pw, perms, home, created) VALUES (?, ?, ?, ?, ?)",
+                    (name, hash_password(password), perms, home, int(time.time())))
+    except sqlite3.IntegrityError:
+        raise ValueError(f"user '{name}' already exists")
+    return get_user(con, name)
+
+
+def update_user(con, name: str, *, perms=None, home=None, password=None):
+    user = get_user(con, check_username(name))
+    if not user:
+        raise ValueError(f"user '{name}' does not exist")
+    if perms is not None:
+        perms = parse_perms(perms)
+        if "a" in user["perms"] and "a" not in perms and admin_count(con) <= 1:
+            raise ValueError("cannot take admin rights from the last admin")
+    if home is not None:
+        home = norm_home(home)
+    if password is not None:
+        check_password(password)
+    if perms is not None:
+        con.execute("UPDATE users SET perms = ? WHERE id = ?", (perms, user["id"]))
+    if home is not None:
+        con.execute("UPDATE users SET home = ? WHERE id = ?", (home, user["id"]))
+    if password is not None:
+        con.execute("UPDATE users SET pw = ?, ver = ver + 1 WHERE id = ?", (hash_password(password), user["id"]))
+    return get_user(con, user["name"])
+
+
+def delete_user(con, name: str) -> None:
+    user = get_user(con, check_username(name))
+    if not user:
+        raise ValueError(f"user '{name}' does not exist")
+    if "a" in user["perms"] and admin_count(con) <= 1:
+        raise ValueError("cannot delete the last admin")
+    con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+
+
+def record_login(con, uid: int, ip: str) -> None:
+    con.execute("UPDATE users SET last_login = ?, last_ip = ? WHERE id = ?", (int(time.time()), ip, uid))
 
 
 # ------------------------------------------------------------------ .env --
@@ -72,21 +249,26 @@ def read_env(path: Path = ENV_FILE) -> dict:
 
 
 def write_env(updates: dict, path: Path = ENV_FILE) -> None:
-    """Обновляет ключи на месте, сохраняя комментарии и порядок строк."""
+    """Обновляет ключи на месте, сохраняя комментарии. Значение None удаляет ключ."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         lines = ["# vault — настройки. Создано vaultctl.py. Не публикуйте этот файл."]
     pending = dict(updates)
-    for i, line in enumerate(lines):
+    result = []
+    for line in lines:
         key = line.split("=", 1)[0].strip()
         if "=" in line and not line.lstrip().startswith("#") and key in pending:
-            lines[i] = f"{key}={pending.pop(key)}"
-    lines += [f"{k}={v}" for k, v in pending.items()]
+            value = pending.pop(key)
+            if value is not None:
+                result.append(f"{key}={value}")
+            continue
+        result.append(line)
+    result += [f"{k}={v}" for k, v in pending.items() if v is not None]
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write("\n".join(result) + "\n")
     os.replace(tmp, path)
 
 
@@ -96,82 +278,253 @@ def load_env_into_os(path: Path = ENV_FILE) -> None:
         os.environ.setdefault(key, value)
 
 
+# ------------------------------------------------------- владелец файлов --
+
+def owner_ids():
+    env = read_env()
+    try:
+        return int(env["VAULT_UID"]), int(env["VAULT_GID"])
+    except (KeyError, ValueError):
+        return None
+
+
+def fix_owner(*paths, recursive: bool = False) -> None:
+    """Если утилиту запустили от root, файлы, которые она создала, отдаём пользователю,
+    от имени которого работает сайт (VAULT_UID/VAULT_GID из .env)."""
+    ids = owner_ids()
+    if ids is None or getattr(os, "geteuid", lambda: -1)() != 0:
+        return
+    for p in paths:
+        p = Path(p)
+        if not p.exists():
+            continue
+        os.chown(p, *ids, follow_symlinks=False)
+        if recursive and p.is_dir():
+            for root, dirs, files in os.walk(p):
+                for name in dirs + files:
+                    os.chown(os.path.join(root, name), *ids, follow_symlinks=False)
+
+
+def ensure_home(home: str) -> None:
+    """Создаёт домашнюю папку пользователя внутри files/, если её нет."""
+    if not home:
+        return
+    p = files_dir()
+    for part in home.split("/"):
+        p = p / part
+        if not p.exists():
+            p.mkdir(mode=0o755)
+            fix_owner(p)
+
+
 # ------------------------------------------------------------------- CLI --
 
-def ask_password() -> str:
+def die(message: str):
+    sys.exit(f"vaultctl: {message}")
+
+
+def ask_new_password(who: str) -> str:
     if not sys.stdin.isatty():
         pw = sys.stdin.readline().rstrip("\r\n")
-        if len(pw) < MIN_PASSWORD_LEN:
-            sys.exit(f"Пароль слишком короткий (минимум {MIN_PASSWORD_LEN} символов).")
+        try:
+            check_password(pw)
+        except ValueError as e:
+            die(str(e))
         return pw
     while True:
-        pw = getpass.getpass("Новый пароль: ")
-        if len(pw) < MIN_PASSWORD_LEN:
+        pw = getpass.getpass(f"Новый пароль для {who}: ")
+        try:
+            check_password(pw)
+        except ValueError:
             print(f"  Минимум {MIN_PASSWORD_LEN} символов. Лучше 14+ или фраза из нескольких слов.")
             continue
         if getpass.getpass("Повторите пароль: ") != pw:
             print("  Пароли не совпадают, ещё раз.")
             continue
-        if len(pw) < 12:
-            print("  (Пароль короче 12 символов — сработает, но лучше длиннее.)")
         return pw
 
 
-def cmd_init(args: list) -> None:
-    env = read_env()
-    domain = None
-    if "--domain" in args:
-        i = args.index("--domain")
-        domain = args[i + 1] if i + 1 < len(args) else ""
-    if env.get("VAULT_PASSWORD_HASH") and sys.stdin.isatty():
-        if input("Уже настроено. Перезаписать домен и пароль? [y/N] ").strip().lower() not in ("y", "yes", "д", "да"):
-            return
-    if domain is None:
-        if sys.stdin.isatty():
-            current = env.get("DOMAIN", "")
-            hint = f" [{current}]" if current and current != ":80" else ""
-            domain = input(f"Домен сайта, например files.example.com (Enter — без домена){hint}: ").strip() or (
-                current if current != ":80" else "")
-        else:
-            domain = env.get("DOMAIN", "")
-    domain = domain.removeprefix("https://").removeprefix("http://").strip("/")
+def confirm(question: str) -> bool:
+    if not sys.stdin.isatty():
+        return True
+    return input(question).strip().lower() in ("y", "yes", "д", "да")
 
-    password = ask_password()
+
+def cli_db():
+    try:
+        return open_db(create=True) if db_path().exists() else open_db()
+    except FileNotFoundError as e:
+        die(str(e))
+
+
+def cmd_init(a) -> None:
+    env = read_env()
+    tty = sys.stdin.isatty()
+    if env.get("VAULT_SECRET_KEY") and db_path().exists() and tty:
+        if not confirm("Уже настроено. Перенастроить домен и администратора? [y/N] "):
+            return
+    domain = a.domain
+    if domain is None:
+        current = env.get("DOMAIN", "")
+        current = "" if current == ":80" else current
+        if tty:
+            hint = f" [{current}]" if current else ""
+            domain = input(f"Домен сайта, например files.example.com (Enter — без домена){hint}: ").strip() or current
+        else:
+            domain = current
+    domain = domain.removeprefix("https://").removeprefix("http://").strip("/")
     https = bool(domain) and domain != ":80"
+
+    admin = a.admin
+    if admin is None:
+        admin = (input("Имя администратора [admin]: ").strip() if tty else "") or "admin"
+    try:
+        admin = check_username(admin)
+    except ValueError as e:
+        die(str(e))
+    password = ask_new_password(admin)
+
+    st = BASE_DIR.stat()  # сайт будет работать от имени владельца папки проекта
     write_env({
         "DOMAIN": domain if https else ":80",
         "VAULT_SECRET_KEY": env.get("VAULT_SECRET_KEY") or secrets.token_hex(32),
-        "VAULT_PASSWORD_HASH": hash_password(password),
         "VAULT_COOKIE_SECURE": "1" if https else "0",
         "VAULT_TRUST_PROXY": env.get("VAULT_TRUST_PROXY", "1"),
+        "VAULT_UID": str(st.st_uid),
+        "VAULT_GID": str(st.st_gid),
+        "VAULT_PASSWORD_HASH": None,  # пароль из первой версии больше не используется
     })
-    (BASE_DIR / "files").mkdir(exist_ok=True)
-    print(f"\nГотово: настройки записаны в {ENV_FILE}")
+    files_dir().mkdir(exist_ok=True)
+    data_dir().mkdir(mode=0o700, exist_ok=True)
+    con = open_db(create=True)
+    if get_user(con, admin):
+        update_user(con, admin, perms="rwda", password=password)
+    else:
+        create_user(con, admin, password, "rwda")
+    con.close()
+    fix_owner(files_dir(), data_dir(), db_path())
+
+    print(f"\nГотово. Настройки: {ENV_FILE}, пользователи: {db_path()}")
+    print(f"Администратор: {admin} (все права). Остальных пользователей можно создавать прямо на сайте: useradd")
     if https:
         print(f"Сайт будет доступен по адресу https://{domain}")
     else:
-        print("ВНИМАНИЕ: без домена сайт работает по HTTP — пароль идёт по сети открытым текстом.\n"
-              "Для нормального HTTPS привяжите домен (A-запись на IP сервера) и запустите init ещё раз.")
+        print("ВНИМАНИЕ: без домена сайт работает по HTTP — пароли идут по сети открытым текстом.\n"
+              "Для HTTPS привяжите домен (A-запись на IP сервера) и запустите init ещё раз.")
 
 
-def cmd_passwd(_args: list) -> None:
-    if not read_env().get("VAULT_SECRET_KEY"):
-        sys.exit("Сначала выполните: python3 vaultctl.py init")
-    write_env({"VAULT_PASSWORD_HASH": hash_password(ask_password())})
-    print("Пароль изменён. Перезапустите сервис, чтобы он подхватил новый пароль:\n"
-          "  docker compose up -d --force-recreate vault     # или: systemctl restart vault")
+def cmd_users(_a) -> None:
+    con = cli_db()
+    rows = list_users(con)
+    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} LAST LOGIN")
+    for u in rows:
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(u["last_login"])) if u["last_login"] else "never"
+        if u["last_ip"]:
+            last += f" from {u['last_ip']}"
+        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {last}")
 
 
-def cmd_hash(_args: list) -> None:
-    print(hash_password(ask_password()))
+def cmd_useradd(a) -> None:
+    con = cli_db()
+    try:
+        name = check_username(a.name)
+        perms = parse_perms(a.perms)
+        home = norm_home(a.home)
+    except ValueError as e:
+        die(str(e))
+    if get_user(con, name):
+        die(f"user '{name}' already exists")
+    try:
+        user = create_user(con, name, ask_new_password(name), perms, home)
+    except ValueError as e:
+        die(str(e))
+    ensure_home(home)
+    fix_owner(db_path())
+    print(f"Создан пользователь {user['name']}: права {fmt_perms(user['perms'])}, папка /{user['home']}")
+
+
+def cmd_usermod(a) -> None:
+    if a.perms is None and a.home is None:
+        die("nothing to change: use -p PERMS and/or -d FOLDER")
+    con = cli_db()
+    try:
+        user = update_user(con, a.name, perms=a.perms, home=a.home)
+    except ValueError as e:
+        die(str(e))
+    ensure_home(user["home"])
+    print(f"{user['name']}: права {fmt_perms(user['perms'])}, папка /{user['home']}")
+
+
+def cmd_passwd(a) -> None:
+    con = cli_db()
+    if not get_user(con, a.name.lower()):
+        die(f"user '{a.name}' does not exist")
+    try:
+        update_user(con, a.name, password=ask_new_password(a.name))
+    except ValueError as e:
+        die(str(e))
+    print("Пароль изменён. Открытые сессии этого пользователя завершены.")
+
+
+def cmd_userdel(a) -> None:
+    con = cli_db()
+    if not a.yes and not confirm(f"Удалить пользователя {a.name}? Его файлы останутся. [y/N] "):
+        return
+    try:
+        delete_user(con, a.name)
+    except ValueError as e:
+        die(str(e))
+    print(f"Пользователь {a.name} удалён.")
+
+
+def cmd_fixperms(_a) -> None:
+    ids = owner_ids()
+    if ids is None:
+        die("VAULT_UID/VAULT_GID not found in .env (run init first)")
+    if getattr(os, "geteuid", lambda: -1)() != 0:
+        die("run as root: sudo python3 vaultctl.py fixperms")
+    fix_owner(files_dir(), data_dir(), recursive=True)
+    print(f"Владелец files/ и data/ теперь uid={ids[0]} gid={ids[1]}")
 
 
 def main() -> None:
-    commands = {"init": cmd_init, "passwd": cmd_passwd, "hash": cmd_hash}
-    if len(sys.argv) < 2 or sys.argv[1] not in commands:
-        print(__doc__.strip())
-        sys.exit(1)
-    commands[sys.argv[1]](sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        prog="vaultctl.py", description="vault: настройка и пользователи",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[-1])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="первичная настройка: домен и администратор")
+    p.add_argument("--domain", help="домен (пусто — без HTTPS)")
+    p.add_argument("--admin", help="имя администратора (по умолчанию admin)")
+    p.set_defaults(func=cmd_init)
+
+    sub.add_parser("users", help="список пользователей").set_defaults(func=cmd_users)
+
+    p = sub.add_parser("useradd", help="создать пользователя")
+    p.add_argument("-p", "--perms", default="r", help="права: r, w, d, a (по умолчанию r)")
+    p.add_argument("-d", "--home", default="", help="папка внутри files/, которой ограничен пользователь")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_useradd)
+
+    p = sub.add_parser("usermod", help="изменить права или папку")
+    p.add_argument("-p", "--perms")
+    p.add_argument("-d", "--home", help="'/' — доступ ко всем файлам")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_usermod)
+
+    p = sub.add_parser("passwd", help="задать пароль пользователю")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_passwd)
+
+    p = sub.add_parser("userdel", help="удалить пользователя")
+    p.add_argument("-y", "--yes", action="store_true", help="не спрашивать подтверждение")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_userdel)
+
+    sub.add_parser("fixperms", help="вернуть владельца files/ и data/").set_defaults(func=cmd_fixperms)
+
+    args = parser.parse_args()
+    args.func(args)
 
 
 if __name__ == "__main__":
