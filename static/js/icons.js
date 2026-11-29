@@ -40,6 +40,7 @@ const ICONS = {
   'chevron-down': '<path d="m6 9 6 6 6-6"/>',
   'arrow-up': '<path d="M12 19V5M6 11l6-6 6 6"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  send: '<path d="M21.5 3.5 2.8 10.6a.6.6 0 0 0 0 1.1l6.6 2.6 2.6 6.6a.6.6 0 0 0 1.1 0L20.4 2.6"/><path d="m9.4 14.3 12.1-10.8"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',

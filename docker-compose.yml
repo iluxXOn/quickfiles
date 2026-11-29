@@ -25,6 +25,57 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Telegram-бот: включается командой  python3 vaultctl.py telegram  (пишет COMPOSE_PROFILES в .env)
+  bot:
+    build:
+      context: .
+      dockerfile: bot/Dockerfile
+    profiles: ["bot"]
+    restart: unless-stopped
+    user: "${VAULT_UID:-10001}:${VAULT_GID:-10001}"
+    env_file: .env
+    environment:
+      VAULT_FILES_DIR: /files
+      VAULT_DATA_DIR: /data
+      TG_API_URL: http://tgapi:8081
+      TG_API_DIR: /var/lib/telegram-bot-api
+    volumes:
+      - ./files:/files
+      - ./data:/data
+      - ./tgapi:/var/lib/telegram-bot-api   # файлы от своего сервера Bot API (режим больших файлов)
+    # наружу ничего не открыто: бот сам опрашивает Telegram
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # Свой сервер Bot API: файлы до 2 ГБ в обе стороны. Нужны TG_API_ID и TG_API_HASH с my.telegram.org.
+  tgapi:
+    image: aiogram/telegram-bot-api:10.5
+    profiles: ["bigfiles"]
+    restart: unless-stopped
+    # тот же пользователь, что у бота, чтобы бот мог читать скачанные сервером файлы
+    user: "${VAULT_UID:-10001}:${VAULT_GID:-10001}"
+    entrypoint: ["telegram-bot-api", "--local", "--http-port=8081",
+                 "--dir=/var/lib/telegram-bot-api", "--temp-dir=/var/lib/telegram-bot-api/tmp"]
+    environment:
+      TELEGRAM_API_ID: ${TG_API_ID:-}
+      TELEGRAM_API_HASH: ${TG_API_HASH:-}
+    volumes:
+      - ./tgapi:/var/lib/telegram-bot-api
+    expose:
+      - "8081"                     # только для бота внутри docker-сети
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
   caddy:
     image: caddy:2
     restart: unless-stopped

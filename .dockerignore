@@ -3,6 +3,7 @@
 !.env.example
 files/
 data/
+tgapi/
 venv/
 .venv/
 __pycache__/

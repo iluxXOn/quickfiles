@@ -3,6 +3,7 @@
 files/*
 !files/.gitkeep
 data/
+tgapi/
 venv/
 .venv/
 __pycache__/

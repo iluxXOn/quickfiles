@@ -76,6 +76,9 @@ body.in-app::selection { background: var(--sel); }
   transition: background-color .12s, border-color .12s;
 }
 .btn .ic { width: 18px; height: 18px; }
+a.btn { color: inherit; text-decoration: none; }
+.tg-open { margin: 14px 0 6px; }
+.tg-code { user-select: all; }
 .btn:hover { border-color: var(--line-2); background: var(--hover-2); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; text-shadow: none; }
 .btn.primary:hover { filter: brightness(1.08); }

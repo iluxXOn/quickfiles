@@ -13,6 +13,10 @@
   python3 vaultctl.py shares                        публичные ссылки на файлы
   python3 vaultctl.py unshare ТОКЕН                 отключить ссылку
   python3 vaultctl.py fixperms                      вернуть правильного владельца files/ и data/
+  python3 vaultctl.py domain ДОМЕН                  сменить домен (пусто — без HTTPS)
+  python3 vaultctl.py telegram                      подключить Telegram-бота (токен от @BotFather)
+  python3 vaultctl.py tglink [ИМЯ]                  ссылка, чтобы привязать Telegram к пользователю
+  python3 vaultctl.py tgunlink ИМЯ                  отвязать от пользователя все Telegram-аккаунты
 
 Права — буквы:  r скачивание · w загрузка и создание папок · d удаление и переименование
                 s публичные ссылки на файлы (нужно и r) · a администратор (= всё + пользователи)
@@ -24,12 +28,16 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
 import sqlite3
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -164,6 +172,21 @@ CREATE TABLE IF NOT EXISTS shares (
     last_download  INTEGER
 );
 CREATE INDEX IF NOT EXISTS shares_path ON shares (path);
+-- Telegram-аккаунты, привязанные к пользователям (один пользователь — сколько угодно аккаунтов)
+CREATE TABLE IF NOT EXISTS tg_users (
+    tg_id       INTEGER PRIMARY KEY,            -- id пользователя Telegram
+    uid         INTEGER NOT NULL,               -- users.id
+    ver         INTEGER NOT NULL,               -- users.ver на момент привязки: смена пароля отвязывает
+    cwd         TEXT    NOT NULL DEFAULT '',    -- текущая папка в боте (куда сохраняются файлы)
+    tg_name     TEXT,
+    linked      INTEGER NOT NULL
+);
+-- одноразовые коды привязки (хранится только sha256 кода)
+CREATE TABLE IF NOT EXISTS tg_codes (
+    code_hash   TEXT    PRIMARY KEY,
+    uid         INTEGER NOT NULL,
+    expires     INTEGER NOT NULL
+);
 """
 
 
@@ -229,6 +252,7 @@ def update_user(con, name: str, *, perms=None, home=None, password=None):
         con.execute("UPDATE users SET home = ? WHERE id = ?", (home, user["id"]))
     if password is not None:
         con.execute("UPDATE users SET pw = ?, ver = ver + 1 WHERE id = ?", (hash_password(password), user["id"]))
+        forget_telegram(con, user["id"])  # смена пароля завершает все сессии, в том числе в Telegram
     return get_user(con, user["name"])
 
 
@@ -240,6 +264,7 @@ def delete_user(con, name: str) -> None:
         raise ValueError("cannot delete the last admin")
     con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
     con.execute("DELETE FROM shares WHERE uid = ?", (user["id"],))  # его ссылки перестают работать
+    forget_telegram(con, user["id"])
 
 
 def record_login(con, uid: int, ip: str) -> None:
@@ -287,6 +312,123 @@ def share_paths_removed(con, path: str) -> None:
     for row in con.execute("SELECT token, path FROM shares").fetchall():
         if row["path"] == path or row["path"].startswith(path + "/"):
             delete_share(con, row["token"])
+
+
+def forget_telegram(con, uid: int) -> None:
+    con.execute("DELETE FROM tg_users WHERE uid = ?", (uid,))
+    con.execute("DELETE FROM tg_codes WHERE uid = ?", (uid,))
+
+
+# ------------------------------------------------------- Telegram-бот --
+
+TG_CODE_TTL = 10 * 60                     # код привязки действует 10 минут
+TG_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{30,64}$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+def _sha(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def env_value(name: str, default: str = "") -> str:
+    """Переменная окружения, а без неё — значение из .env (для запуска утилиты на сервере)."""
+    value = os.environ.get(name)
+    if value is None:
+        value = read_env().get(name, default)
+    return value.strip()
+
+
+def tg_bot_username() -> str:
+    return env_value("TG_BOT_USERNAME").lstrip("@")
+
+
+def tg_deep_link(code: str) -> str:
+    return f"https://t.me/{tg_bot_username()}?start={code}"
+
+
+def public_url() -> str:
+    """Адрес сайта для ссылок, которые выдаёт бот: VAULT_PUBLIC_URL или https://DOMAIN."""
+    url = env_value("VAULT_PUBLIC_URL").rstrip("/")
+    if url:
+        return url
+    domain = env_value("DOMAIN")
+    return f"https://{domain}" if domain and not domain.startswith(":") else ""
+
+
+def tg_new_code(con, uid: int, ttl: int = TG_CODE_TTL) -> str:
+    """Одноразовый код для ссылки t.me/<бот>?start=<код>."""
+    now = int(time.time())
+    con.execute("DELETE FROM tg_codes WHERE expires < ?", (now,))
+    code = secrets.token_urlsafe(18)  # 24 символа A-Z a-z 0-9 _ - : подходят для параметра start
+    con.execute("INSERT INTO tg_codes (code_hash, uid, expires) VALUES (?, ?, ?)", (_sha(code), uid, now + ttl))
+    return code
+
+
+def tg_redeem_code(con, code: str, tg_id: int, tg_name: str = ""):
+    """Привязывает Telegram-аккаунт по коду. Возвращает пользователя или None (код неверный,
+    просрочен или уже использован)."""
+    if not TOKEN_RE.match(code or ""):
+        return None
+    h, now = _sha(code), int(time.time())
+    row = con.execute("SELECT uid FROM tg_codes WHERE code_hash = ? AND expires >= ?", (h, now)).fetchone()
+    # DELETE решает гонку: код срабатывает ровно один раз
+    if row is None or con.execute("DELETE FROM tg_codes WHERE code_hash = ?", (h,)).rowcount != 1:
+        return None
+    user = get_user_by_id(con, row["uid"])
+    if user is None:
+        return None
+    con.execute(
+        "INSERT INTO tg_users (tg_id, uid, ver, cwd, tg_name, linked) VALUES (?, ?, ?, '', ?, ?) "
+        "ON CONFLICT(tg_id) DO UPDATE SET uid = excluded.uid, ver = excluded.ver, cwd = '', "
+        "tg_name = excluded.tg_name, linked = excluded.linked",
+        (tg_id, user["id"], user["ver"], (tg_name or "")[:64], now))
+    return user
+
+
+def tg_get(con, tg_id: int):
+    """(пользователь, привязка) для Telegram-аккаунта или (None, None). Привязка гаснет, если
+    пользователя удалили или сменили ему пароль."""
+    link = con.execute("SELECT * FROM tg_users WHERE tg_id = ?", (tg_id,)).fetchone()
+    if link is None:
+        return None, None
+    user = get_user_by_id(con, link["uid"])
+    if user is None or user["ver"] != link["ver"]:
+        con.execute("DELETE FROM tg_users WHERE tg_id = ?", (tg_id,))
+        return None, None
+    return user, link
+
+
+def tg_set_cwd(con, tg_id: int, cwd: str) -> None:
+    con.execute("UPDATE tg_users SET cwd = ? WHERE tg_id = ?", (cwd, tg_id))
+
+
+def tg_unlink(con, tg_id: int) -> int:
+    return con.execute("DELETE FROM tg_users WHERE tg_id = ?", (tg_id,)).rowcount
+
+
+def tg_unlink_user(con, uid: int) -> int:
+    return con.execute("DELETE FROM tg_users WHERE uid = ?", (uid,)).rowcount
+
+
+def tg_links_for(con, uid: int):
+    return con.execute("SELECT t.* FROM tg_users t JOIN users u ON u.id = t.uid AND u.ver = t.ver "
+                       "WHERE t.uid = ? ORDER BY t.linked", (uid,)).fetchall()
+
+
+def tg_call(token: str, method: str, params: dict | None = None, timeout: float = 20) -> dict:
+    """Запрос к облачному Bot API (только стандартная библиотека)."""
+    data = urllib.parse.urlencode(params).encode() if params else None
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=data)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return json.load(e)
+        except ValueError:
+            return {"ok": False, "description": f"HTTP {e.code}"}
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"ok": False, "network": True, "description": str(getattr(e, "reason", e))}
 
 
 # ------------------------------------------------------------------ .env --
@@ -418,6 +560,13 @@ def cli_db():
         die(str(e))
 
 
+def clean_domain(domain: str) -> str:
+    domain = (domain or "").strip().lower().removeprefix("https://").removeprefix("http://").strip("/")
+    if domain and domain != ":80" and not re.fullmatch(r"[a-z0-9.-]+", domain):
+        die(f"invalid domain: {domain!r} (example: files.example.com)")
+    return domain
+
+
 def cmd_init(a) -> None:
     env = read_env()
     tty = sys.stdin.isatty()
@@ -433,7 +582,7 @@ def cmd_init(a) -> None:
             domain = input(f"Домен сайта, например files.example.com (Enter — без домена){hint}: ").strip() or current
         else:
             domain = current
-    domain = domain.removeprefix("https://").removeprefix("http://").strip("/")
+    domain = clean_domain(domain)
     https = bool(domain) and domain != ":80"
 
     admin = a.admin
@@ -477,12 +626,14 @@ def cmd_init(a) -> None:
 def cmd_users(_a) -> None:
     con = cli_db()
     rows = list_users(con)
-    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} LAST LOGIN   (r скачать w загрузить d удалять s ссылки a админ)")
+    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} {'TG':<3} LAST LOGIN   "
+          "(r скачать w загрузить d удалять s ссылки a админ; TG — привязано Telegram-аккаунтов)")
     for u in rows:
         last = time.strftime("%Y-%m-%d %H:%M", time.localtime(u["last_login"])) if u["last_login"] else "never"
         if u["last_ip"]:
             last += f" from {u['last_ip']}"
-        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {last}")
+        tg = len(tg_links_for(con, u["id"])) or "-"
+        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {tg!s:<3} {last}")
 
 
 def cmd_useradd(a) -> None:
@@ -569,6 +720,157 @@ def cmd_fixperms(_a) -> None:
     print(f"Владелец files/ и data/ теперь uid={ids[0]} gid={ids[1]}")
 
 
+def cmd_domain(a) -> None:
+    if not read_env().get("VAULT_SECRET_KEY"):
+        die("not configured yet: run python3 vaultctl.py init")
+    domain = clean_domain(a.domain)
+    https = bool(domain) and domain != ":80"
+    write_env({"DOMAIN": domain if https else ":80", "VAULT_COOKIE_SECURE": "1" if https else "0"})
+    print(f"Домен: {domain}. Примените: docker compose up -d" if https else
+          "Сайт будет работать без домена, по HTTP. Примените: docker compose up -d")
+
+
+BOTFATHER_HELP = """
+Как создать бота (1 минута):
+  1. Откройте в Telegram @BotFather: https://t.me/BotFather
+  2. Отправьте ему команду /newbot
+  3. Введите имя бота — любое, например «Мои файлы»
+  4. Введите username — латиницей, в конце обязательно «bot», например myfiles_bot
+  5. BotFather пришлёт токен вида 1234567890:AAH...  — скопируйте его и вставьте ниже.
+  Токен — это пароль бота: никому его не показывайте. Если он утёк — в @BotFather
+  выберите /revoke и запустите эту команду ещё раз с новым токеном.
+"""
+
+BIGFILES_HELP = """
+Обычный Bot API Telegram позволяет боту принимать файлы до 20 МБ и отправлять до 50 МБ.
+Файлы крупнее бот всё равно выдаст — временной ссылкой на скачивание с сайта.
+Чтобы бот сам принимал и отправлял файлы до 2 ГБ, рядом запускается свой сервер Bot API
+(контейнер tgapi). Ему нужны api_id и api_hash вашего аккаунта Telegram:
+  1. Войдите на https://my.telegram.org (номер телефона, код придёт в Telegram)
+  2. Откройте «API development tools»
+  3. Заполните App title и Short name (любые, например quickfiles), нажмите Create application
+  4. Скопируйте «App api_id» (число) и «App api_hash» (32 символа)
+"""
+
+
+def ask(question: str, default: str = "") -> str:
+    hint = f" [{default}]" if default else ""
+    answer = input(f"{question}{hint}: ").strip()
+    return answer or default
+
+
+def ask_yes(question: str, default: bool = False) -> bool:
+    answer = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes", "д", "да")
+
+
+def cmd_telegram(a) -> None:
+    env = read_env()
+    if not env.get("VAULT_SECRET_KEY"):
+        die("not configured yet: run python3 vaultctl.py init")
+    if a.off:
+        write_env({"COMPOSE_PROFILES": None, "TG_LOCAL_API": None})
+        print("Бот выключен в настройках. Остановите контейнеры:\n"
+              "  docker compose --profile bot --profile bigfiles rm -sf bot tgapi")
+        return
+    if not sys.stdin.isatty():
+        die("this command is interactive: run it in a terminal")
+
+    old_token = env.get("TG_BOT_TOKEN", "")
+    old_local = env.get("TG_LOCAL_API") == "1"
+    current = env.get("TG_BOT_USERNAME", "")
+    print(BOTFATHER_HELP)
+    username = ""
+    for _ in range(5):
+        prompt = "Токен бота (ввод не отображается)"
+        prompt += f", Enter — оставить @{current}: " if old_token else ": "
+        token = getpass.getpass(prompt).strip() or old_token
+        if not TG_TOKEN_RE.match(token):
+            print("  Это не похоже на токен. Он выглядит так: 1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw")
+            continue
+        if token == old_token and old_local and current:
+            username = current  # бот уже работает через свой сервер Bot API: облачный getMe не нужен
+            break
+        me = tg_call(token, "getMe")
+        if me.get("ok"):
+            username = me["result"]["username"]
+            print(f"  ✓ Бот найден: @{username} ({me['result'].get('first_name', '')})")
+            break
+        if me.get("network"):
+            print(f"  Не удалось связаться с api.telegram.org: {me['description']}")
+            if ask_yes("  Сохранить токен без проверки?"):
+                username = ask("  Username бота (без @)").lstrip("@")
+                if username:
+                    break
+            continue
+        print(f"  Telegram ответил: {me.get('description', 'ошибка')}. Проверьте токен и вставьте ещё раз.")
+    if not username:
+        die("бот не настроен")
+
+    print(BIGFILES_HELP)
+    local = ask_yes("Включить файлы до 2 ГБ через свой сервер Bot API?", default=old_local)
+    updates = {"TG_BOT_TOKEN": token, "TG_BOT_USERNAME": username, "COMPOSE_PROFILES": "bot"}
+    if local:
+        api_id = ask("api_id", env.get("TG_API_ID", ""))
+        while not api_id.isdigit():
+            api_id = ask("  api_id — это число, например 1234567")
+        api_hash = getpass.getpass("api_hash (ввод не отображается"
+                                   + (", Enter — оставить текущий): " if env.get("TG_API_HASH") else "): ")).strip()
+        api_hash = api_hash or env.get("TG_API_HASH", "")
+        while not re.fullmatch(r"[0-9a-f]{32}", api_hash):
+            api_hash = getpass.getpass("  api_hash — 32 символа 0-9 a-f: ").strip().lower()
+        updates.update(TG_API_ID=api_id, TG_API_HASH=api_hash, TG_LOCAL_API="1", COMPOSE_PROFILES="bot,bigfiles")
+        if not old_local or token != old_token:
+            # Telegram требует «выйти» из облачного Bot API, прежде чем бот заработает на своём сервере.
+            r = tg_call(token, "logOut")
+            if r.get("ok"):
+                print("  ✓ Бот переключён на свой сервер Bot API")
+            else:
+                print(f"  ! logOut не удался ({r.get('description')}). Если бот не будет получать сообщения,\n"
+                      f"    выполните эту команду ещё раз.")
+        tgapi = BASE_DIR / "tgapi"
+        tgapi.mkdir(mode=0o700, exist_ok=True)
+        fix_owner(tgapi)
+    else:
+        updates["TG_LOCAL_API"] = None
+        if old_local:
+            print("  Бот вернётся на облачный Bot API. Telegram пускает обратно не раньше чем через 10 минут\n"
+                  "  после переключения — если бот сразу не отвечает, просто подождите.")
+    write_env(updates)
+    print(f"\nГотово: @{username}. Запустите: docker compose up -d --build")
+    print("Затем привяжите свой Telegram: на сайте меню профиля → «Telegram bot…»,\n"
+          "или на сервере: python3 vaultctl.py tglink")
+
+
+def cmd_tglink(a) -> None:
+    if not tg_bot_username():
+        die("Telegram bot is not configured: run python3 vaultctl.py telegram")
+    con = cli_db()
+    if a.name:
+        user = get_user(con, a.name.strip().lower())
+        if not user:
+            die(f"user '{a.name}' does not exist")
+    else:
+        user = con.execute("SELECT * FROM users WHERE perms LIKE '%a%' ORDER BY id LIMIT 1").fetchone()
+        if not user:
+            die("no admin user found")
+    code = tg_new_code(con, user["id"], a.ttl * 60)
+    print(f"Привязать Telegram к пользователю {user['name']} (ссылка одноразовая, действует {a.ttl} мин):")
+    print(f"  {tg_deep_link(code)}")
+    print(f"Или отправьте боту @{tg_bot_username()} сообщение:  /start {code}")
+
+
+def cmd_tgunlink(a) -> None:
+    con = cli_db()
+    user = get_user(con, a.name.strip().lower())
+    if not user:
+        die(f"user '{a.name}' does not exist")
+    n = tg_unlink_user(con, user["id"])
+    print(f"{user['name']}: отвязано Telegram-аккаунтов: {n}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="vaultctl.py", description="vault: настройка и пользователи",
@@ -609,6 +911,24 @@ def main() -> None:
     p.set_defaults(func=cmd_unshare)
 
     sub.add_parser("fixperms", help="вернуть владельца files/ и data/").set_defaults(func=cmd_fixperms)
+
+    p = sub.add_parser("domain", help="сменить домен сайта")
+    p.add_argument("domain", nargs="?", default="", help="домен (пусто — без HTTPS)")
+    p.set_defaults(func=cmd_domain)
+
+    p = sub.add_parser("telegram", help="подключить Telegram-бота")
+    p.add_argument("--off", action="store_true", help="выключить бота")
+    p.set_defaults(func=cmd_telegram)
+
+    p = sub.add_parser("tglink", help="ссылка для привязки Telegram к пользователю")
+    p.add_argument("--ttl", type=int, default=10, help="сколько минут действует ссылка (по умолчанию 10)")
+    p.add_argument("name", nargs="?", help="пользователь (по умолчанию — первый администратор)")
+    p.set_defaults(func=cmd_tglink)
+
+    p = sub.add_parser("tgunlink", help="отвязать Telegram от пользователя")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_tgunlink)
+
 
     args = parser.parse_args()
     args.func(args)

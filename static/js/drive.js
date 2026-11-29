@@ -554,6 +554,7 @@ function openAccountMenu(anchor) {
     { header: [h('b', { text: D.user }), h('span', { class: 'muted', text: isAdmin() ? 'administrator' : permWords(D.perms) }), D.home ? h('span', { class: 'muted', text: `folder /${D.home}` }) : null] },
     '-',
     { icon: 'key', label: 'Change password', run: safe(changeOwnPassword) },
+    { icon: 'send', label: 'Telegram bot…', run: safe(telegramDialog) },
     ...THEMES.map((t) => ({ icon: t === theme ? 'check' : 'palette', checked: t === theme, label: `Theme: ${t}`, run: () => applyTheme(t) })),
     '-',
     { icon: 'logout', label: 'Log out', run: safe(logout) },
@@ -1156,6 +1157,48 @@ async function changeOwnPassword() {
         toast('Password changed');
       },
     }],
+  });
+}
+
+// Привязка Telegram-бота: одноразовая ссылка t.me/<бот>?start=<код> на 10 минут.
+async function telegramDialog() {
+  const st = await api('/api/telegram');
+  if (!st.ok) { toast(errText(st), 'err'); return; }
+  if (!st.data.configured) {
+    dialog({
+      title: 'Telegram bot',
+      body: [h('p', { class: 'muted', text: 'The Telegram bot is not set up on this server yet.' }),
+        h('p', { class: 'hint', text: 'Administrator: run  python3 vaultctl.py telegram  on the server.' })],
+      actions: [{ label: 'OK', primary: true, value: true }],
+    });
+    return;
+  }
+  const r = await api('/api/telegram', { method: 'POST' });
+  if (!r.ok) { toast(errText(r), 'err'); return; }
+  const { url, code, bot, expires } = r.data;
+  const linked = st.data.linked;
+  dialog({
+    title: 'Telegram bot',
+    body: [
+      h('p', { text: `Send files to @${bot} in Telegram and they are saved here. Browse and download with /ls in the chat.` }),
+      linked.length ? h('p', { class: 'muted', text: `Connected: ${linked.map((x) => x.name).join(', ')}` }) : null,
+      h('div', { class: 'tg-open' }, h('a', { class: 'btn primary', href: url, target: '_blank', rel: 'noopener noreferrer' },
+        icon('send'), h('span', { text: linked.length ? `Connect another account` : `Open @${bot}` }))),
+      h('p', { class: 'hint' }, `One-time link, valid ${Math.round(expires / 60)} min. Open it where your Telegram is, or send the bot: `,
+        h('code', { class: 'tg-code', text: `/start ${code}` })),
+    ],
+    actions: [
+      linked.length ? {
+        label: 'Disconnect', run: async (close) => {
+          const d = await api('/api/telegram', { method: 'DELETE' });
+          if (!d.ok) { toast(errText(d), 'err'); return; }
+          close(true);
+          toast(`Telegram disconnected (${plural(d.data.removed, 'account')})`);
+        },
+      } : null,
+      { label: 'Copy link', run: async () => toast(await copyText(url) ? 'Link copied' : 'Copy failed') },
+      { label: 'Done', primary: true, value: true },
+    ].filter(Boolean),
   });
 }
 

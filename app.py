@@ -1070,7 +1070,9 @@ def api_userdel(name):
 # /s/<token> — скачивание без входа. Ссылка работает, пока:
 #   не истёк срок, не исчерпан лимит скачиваний, а у автора ещё есть права r и s.
 
-BOT_UA = re.compile(r"bot|crawl|spider|preview|facebookexternalhit|whatsapp|telegram|slack|discord|"
+# Без «telegram»: превью Telegram приходят как «TelegramBot» (ловится по «bot»), а встроенный браузер
+# Telegram на Android пишет «Telegram-Android» — это человек, открывший ссылку, ему нужен файл.
+BOT_UA = re.compile(r"bot|crawl|spider|preview|facebookexternalhit|whatsapp|slack|discord|"
                     r"skype|viber|vkshare|embedly|iframely|linkedin", re.I)
 RESUME_WINDOW = 6 * 3600  # сколько можно докачивать одноразовую ссылку после начала скачивания
 
@@ -1223,6 +1225,36 @@ def public_share(token):
     if is_dir:
         return zip_response(zip_entries(target, name, root), f"{name}.zip")
     return file_response(target, name)
+
+
+# ------------------------------------------------------- Telegram-бот --
+
+@app.get("/api/telegram")
+@need()
+def api_telegram():
+    bot = core.tg_bot_username()
+    linked = [{"name": r["tg_name"] or str(r["tg_id"]), "since": r["linked"]}
+              for r in core.tg_links_for(db(), g.user["id"])]
+    return jsonify(configured=bool(bot), bot=bot, linked=linked)
+
+
+@app.post("/api/telegram")
+@need()
+def api_telegram_link():
+    bot = core.tg_bot_username()
+    if not bot:
+        raise HttpError(503, "Telegram bot is not configured on this server (admin: python3 vaultctl.py telegram)")
+    code = core.tg_new_code(db(), g.user["id"])
+    log.info("telegram link code issued user=%s", g.user["name"])
+    return jsonify(url=core.tg_deep_link(code), code=code, bot=bot, expires=core.TG_CODE_TTL)
+
+
+@app.delete("/api/telegram")
+@need()
+def api_telegram_unlink():
+    n = core.tg_unlink_user(db(), g.user["id"])
+    log.info("telegram unlink user=%s accounts=%d", g.user["name"], n)
+    return jsonify(ok=True, removed=n)
 
 
 if __name__ == "__main__":
