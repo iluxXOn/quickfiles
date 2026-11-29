@@ -56,9 +56,16 @@ apt update && apt install -y git curl python3
 curl -fsSL https://get.docker.com | sh
 ```
 
-**2. Скачать проект из приватного репозитория**
+**2. Скачать проект**
 
-Репозиторий приватный, поэтому серверу нужен ключ только для чтения (deploy key):
+Если репозиторий публичный, ключи не нужны:
+
+```bash
+git clone https://github.com/iluxXOn/quickfiles.git /opt/quickfiles
+cd /opt/quickfiles
+```
+
+Если репозиторий приватный, серверу нужен ключ только для чтения (deploy key):
 
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/quickfiles -N "" -C "vps deploy key"
@@ -180,7 +187,7 @@ docker compose down                          # остановить
 ```bash
 apt install -y git python3-venv caddy
 useradd --system --home /opt/quickfiles --shell /usr/sbin/nologin vault
-git clone git@github.com:iluxXOn/quickfiles.git /opt/quickfiles   # deploy key — см. выше
+git clone https://github.com/iluxXOn/quickfiles.git /opt/quickfiles   # для приватного — deploy key, см. выше
 chown -R vault:vault /opt/quickfiles     # сайт будет работать от пользователя vault
 git config --global --add safe.directory /opt/quickfiles   # чтобы root мог делать git pull
 
