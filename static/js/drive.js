@@ -554,6 +554,7 @@ function openAccountMenu(anchor) {
     { header: [h('b', { text: D.user }), h('span', { class: 'muted', text: isAdmin() ? 'administrator' : permWords(D.perms) }), D.home ? h('span', { class: 'muted', text: `folder /${D.home}` }) : null] },
     '-',
     { icon: 'key', label: 'Change password', run: safe(changeOwnPassword) },
+    { icon: 'send', label: 'Telegram bot', run: safe(telegramDialog) },
     ...THEMES.map((t) => ({ icon: t === theme ? 'check' : 'palette', checked: t === theme, label: `Theme: ${t}`, run: () => applyTheme(t) })),
     '-',
     { icon: 'logout', label: 'Log out', run: safe(logout) },
@@ -1014,7 +1015,9 @@ async function renderUsers() {
     const me = u.name === D.user;
     return h('div', { class: 'tbl-row' },
       h('span', { class: 'cell-user' }, h('span', { class: 'avatar', text: u.name.slice(0, 1).toUpperCase() }),
-        h('span', { class: 'nm-wrap' }, h('span', { class: 'nm', text: u.name }), me ? h('span', { class: 'in-path', text: 'you' }) : null)),
+        h('span', { class: 'nm-wrap' }, h('span', { class: 'nm', text: u.name }),
+          me || u.telegram ? h('span', { class: 'in-path' }, me ? 'you' : null, me && u.telegram ? ' · ' : null,
+            u.telegram ? h('span', { class: 'tg-mark', title: 'Telegram linked' }, icon('send'), u.telegram) : null) : null)),
       permChips(u.perms, safe(async (c, on) => {
         const perms = nextPerms(u.perms, c, on);
         const rr = await api(`/api/users/${encodeURIComponent(u.name)}`, { method: 'PATCH', body: { perms } });
@@ -1157,6 +1160,63 @@ async function changeOwnPassword() {
       },
     }],
   });
+}
+
+// ========================================================= Telegram bot
+async function telegramDialog() {
+  const first = await api('/api/telegram');
+  if (!first.ok) { toast(errText(first), 'err'); return; }
+  const body = h('div', { class: 'tg-body' });
+  let timer = null;
+  dialog({ title: 'Telegram bot', body, actions: [{ label: 'Close', value: null }], onClose: () => clearInterval(timer) });
+
+  async function render(t) {
+    clearInterval(timer);
+    if (!t.bot) {
+      fill(body, h('p', { class: 'muted', text: 'The Telegram bot is not set up on this server yet. The administrator can enable it by running ./install.sh on the server.' }));
+      return;
+    }
+    const botLink = `https://t.me/${t.bot}`;
+    if (t.linked) {
+      fill(body,
+        h('div', { class: 'tg-ok' }, icon('check'), h('span', {}, 'Connected', t.tg_name ? ` as @${t.tg_name}` : '', ' to ', h('b', { text: `@${t.bot}` }))),
+        h('ul', { class: 'tg-help muted' },
+          h('li', {}, 'Send any file, photo or video to the bot — it is saved to ', h('code', { text: `~/${t.upload_dir}` }), '.'),
+          h('li', { text: '/files in the bot — browse folders, download files, create share links.' }),
+          h('li', { text: 'Type part of a file name to search.' })),
+        h('div', { class: 'tg-actions' },
+          h('a', { class: 'btn primary', href: botLink, target: '_blank', rel: 'noopener' }, icon('send'), 'Open the bot'),
+          h('button', {
+            class: 'btn danger', type: 'button',
+            onclick: safe(async () => {
+              const r = await api('/api/telegram/link', { method: 'DELETE' });
+              if (!r.ok) { toast(errText(r), 'err'); return; }
+              toast('Telegram disconnected');
+              render({ ...t, linked: false, tg_name: null });
+            }),
+          }, 'Disconnect')));
+      return;
+    }
+    const r = await api('/api/telegram/link', { method: 'POST' });
+    if (!r.ok) { fill(body, h('p', { class: 'field-err', text: errText(r) })); return; }
+    const cmd = `/start ${r.data.code}`;
+    fill(body,
+      h('p', { class: 'muted', text: 'Upload files by sending them to the bot, browse and download them right in Telegram.' }),
+      h('ol', { class: 'tg-steps' },
+        h('li', {}, 'Press ', h('b', { text: 'Open Telegram' }), ' (on your phone or computer).'),
+        h('li', {}, 'In the bot, press ', h('b', { text: 'Start' }), ' — your account gets connected.')),
+      h('a', { class: 'btn primary tg-open', href: r.data.url, target: '_blank', rel: 'noopener' }, icon('send'), 'Open Telegram'),
+      h('div', { class: 'hint' }, 'Or send this message to ', h('b', { text: `@${t.bot}` }), ':'),
+      linkBox(cmd),
+      h('div', { class: 'hint', text: 'The link works once and expires in 10 minutes. This window updates when the bot is connected.' }));
+    timer = setInterval(async () => {
+      try {
+        const s = await api('/api/telegram');
+        if (s.ok && s.data.linked) { toast('Telegram connected'); render(s.data); }
+      } catch { clearInterval(timer); }
+    }, 3000);
+  }
+  render(first.data);
 }
 
 async function logout() {

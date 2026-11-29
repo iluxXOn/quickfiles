@@ -1,4 +1,9 @@
-# Запуск:  python3 vaultctl.py init  &&  docker compose up -d --build
+# Установка и настройка:  ./install.sh   (или вручную: python3 vaultctl.py init && docker compose up -d --build)
+#
+# Какие сервисы запускать, задаёт COMPOSE_PROFILES в .env:
+#   (пусто)     сайт + Caddy (HTTPS)
+#   bot         + Telegram-бот (файлы до 20 МБ / 50 МБ — ограничение api.telegram.org)
+#   bot,tgapi   + свой Bot API сервер: файлы до 2 ГБ (нужны TG_API_ID и TG_API_HASH)
 services:
   vault:
     build: .
@@ -13,7 +18,7 @@ services:
       VAULT_TRUST_PROXY: "1"
     volumes:
       - ./files:/files             # ваши файлы
-      - ./data:/data               # пользователи (SQLite)
+      - ./data:/data               # пользователи и ссылки (SQLite)
     expose:
       - "8000"                     # наружу не публикуется — только через Caddy
     # песочница: файловая система контейнера только для чтения, никаких capabilities
@@ -35,12 +40,58 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      DOMAIN: ${DOMAIN:?run python3 vaultctl.py init first}
+      DOMAIN: ${DOMAIN:?run ./install.sh first}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data           # тут хранятся TLS-сертификаты
       - caddy_config:/config
 
+  bot:
+    build: .
+    profiles: ["bot"]
+    restart: unless-stopped
+    command: ["python", "bot.py"]
+    env_file: .env
+    environment:
+      VAULT_FILES_DIR: /files
+      VAULT_DATA_DIR: /data
+    volumes:
+      - ./files:/files
+      - ./data:/data
+      - tgapi_data:/var/lib/telegram-bot-api   # сюда свой Bot API сервер скачивает присланные файлы
+    depends_on:
+      tgapi:
+        condition: service_started
+        required: false
+    # root нужен только чтобы забирать файлы у Bot API сервера и отдавать их владельцу хранилища
+    user: "0:0"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+
+  tgapi:
+    image: aiogram/telegram-bot-api:latest
+    profiles: ["tgapi"]
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TG_API_ID:-}
+      TELEGRAM_API_HASH: ${TG_API_HASH:-}
+      TELEGRAM_LOCAL: "1"          # режим --local: файлы до 2 ГБ
+    volumes:
+      - tgapi_data:/var/lib/telegram-bot-api
+      - ./files:/files:ro          # чтобы отправлять файлы из хранилища без копирования
+    expose:
+      - "8081"                     # доступен только боту, наружу не открыт
+
 volumes:
   caddy_data:
   caddy_config:
+  tgapi_data:

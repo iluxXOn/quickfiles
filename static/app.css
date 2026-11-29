@@ -395,6 +395,19 @@ select.field { cursor: pointer; }
 .share-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .creds { margin: 0; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--bg); color: var(--accent); white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* Telegram */
+a.btn { text-decoration: none; }
+.tg-body { display: flex; flex-direction: column; gap: 12px; }
+.tg-body p { margin: 0; }
+.tg-steps, .tg-help { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
+.tg-open { align-self: flex-start; height: 42px; padding: 0 20px; }
+.tg-ok { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--row-sel-line); border-radius: 10px; background: var(--row-sel); color: var(--bold); }
+.tg-ok .ic { color: var(--accent); }
+.tg-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tg-body code { color: var(--accent); }
+.tg-mark { display: inline-flex; align-items: center; gap: 4px; color: var(--path); }
+.tg-mark .ic { width: 12px; height: 12px; }
+
 /* выбор папки (перемещение) */
 .picker-crumb { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
 .picker { display: flex; flex-direction: column; max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }

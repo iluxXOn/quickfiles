@@ -12,6 +12,8 @@
   python3 vaultctl.py userdel ИМЯ
   python3 vaultctl.py shares                        публичные ссылки на файлы
   python3 vaultctl.py unshare ТОКЕН                 отключить ссылку
+  python3 vaultctl.py tglink ИМЯ                    ссылка для привязки Telegram-бота к пользователю
+  python3 vaultctl.py tgunlink ИМЯ                  отвязать Telegram
   python3 vaultctl.py fixperms                      вернуть правильного владельца files/ и data/
 
 Права — буквы:  r скачивание · w загрузка и создание папок · d удаление и переименование
@@ -164,7 +166,34 @@ CREATE TABLE IF NOT EXISTS shares (
     last_download  INTEGER
 );
 CREATE INDEX IF NOT EXISTS shares_path ON shares (path);
+CREATE TABLE IF NOT EXISTS tg_codes (         -- одноразовые коды привязки Telegram (10 минут)
+    code     TEXT    PRIMARY KEY,
+    uid      INTEGER NOT NULL,
+    expires  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (             -- служебные значения (например, имя бота)
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
 """
+
+# колонки, добавленные в новых версиях: (таблица, колонка, тип)
+MIGRATIONS = [
+    ("users", "tg_id", "INTEGER"),     # id Telegram-аккаунта, привязанного к пользователю
+    ("users", "tg_name", "TEXT"),      # @username для отображения
+    ("users", "tg_dir", "TEXT"),       # куда бот складывает присланные файлы
+]
+
+
+def migrate(con) -> None:
+    for table, column, kind in MIGRATIONS:
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            try:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            except sqlite3.OperationalError:
+                pass  # параллельно добавил другой процесс (сайт или бот)
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_tg ON users (tg_id) WHERE tg_id IS NOT NULL")
 
 
 def open_db(path=None, create: bool = False) -> sqlite3.Connection:
@@ -177,6 +206,7 @@ def open_db(path=None, create: bool = False) -> sqlite3.Connection:
     con.execute("PRAGMA busy_timeout = 15000")
     if create:
         con.executescript(SCHEMA)
+        migrate(con)
         if not existed:
             os.chmod(path, 0o600)  # в базе хеши паролей — читать её может только владелец
     return con
@@ -240,6 +270,57 @@ def delete_user(con, name: str) -> None:
         raise ValueError("cannot delete the last admin")
     con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
     con.execute("DELETE FROM shares WHERE uid = ?", (user["id"],))  # его ссылки перестают работать
+
+
+def meta_get(con, key: str, default=None):
+    row = con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def meta_set(con, key: str, value) -> None:
+    con.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value))
+
+
+# ---------------------------------------------------------------- Telegram --
+
+TG_CODE_TTL = 600
+
+
+def tg_new_code(con, uid: int) -> str:
+    """Одноразовый код для привязки: https://t.me/<bot>?start=<code>."""
+    now = int(time.time())
+    con.execute("DELETE FROM tg_codes WHERE expires < ? OR uid = ?", (now, uid))
+    code = "link-" + secrets.token_urlsafe(18)   # не длиннее 64 символов — ограничение Telegram
+    con.execute("INSERT INTO tg_codes (code, uid, expires) VALUES (?, ?, ?)", (code, uid, now + TG_CODE_TTL))
+    return code
+
+
+def tg_use_code(con, code: str, tg_id: int, tg_name: str):
+    """Привязывает Telegram-аккаунт по коду. Возвращает пользователя или None."""
+    row = con.execute("SELECT uid FROM tg_codes WHERE code = ? AND expires >= ?", (code, int(time.time()))).fetchone()
+    if not row:
+        return None
+    con.execute("DELETE FROM tg_codes WHERE code = ?", (code,))
+    con.execute("UPDATE users SET tg_id = NULL, tg_name = NULL WHERE tg_id = ?", (tg_id,))  # один TG — один пользователь
+    con.execute("UPDATE users SET tg_id = ?, tg_name = ? WHERE id = ?", (tg_id, tg_name, row[0]))
+    return get_user_by_id(con, row[0])
+
+
+def tg_user(con, tg_id: int):
+    return con.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,)).fetchone()
+
+
+def tg_unlink(con, uid: int) -> None:
+    con.execute("UPDATE users SET tg_id = NULL, tg_name = NULL WHERE id = ?", (uid,))
+
+
+def tg_set_dir(con, uid: int, rel: str) -> None:
+    con.execute("UPDATE users SET tg_dir = ? WHERE id = ?", (rel, uid))
+
+
+def bot_username(con):
+    return meta_get(con, "tg_bot") or os.environ.get("TG_BOT_USERNAME") or read_env().get("TG_BOT_USERNAME")
 
 
 def record_login(con, uid: int, ip: str) -> None:
@@ -466,23 +547,24 @@ def cmd_init(a) -> None:
     fix_owner(files_dir(), data_dir(), db_path())
 
     print(f"\nГотово. Настройки: {ENV_FILE}, пользователи: {db_path()}")
-    print(f"Администратор: {admin} (все права). Остальных пользователей можно создавать прямо на сайте: useradd")
+    print(f"Администратор: {admin} (все права). Остальных пользователей можно создать на сайте в разделе Users.")
     if https:
         print(f"Сайт будет доступен по адресу https://{domain}")
     else:
         print("ВНИМАНИЕ: без домена сайт работает по HTTP — пароли идут по сети открытым текстом.\n"
-              "Для HTTPS привяжите домен (A-запись на IP сервера) и запустите init ещё раз.")
+              "Для HTTPS привяжите домен (A-запись на IP сервера) и запустите ./install.sh ещё раз.")
 
 
 def cmd_users(_a) -> None:
     con = cli_db()
     rows = list_users(con)
-    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} LAST LOGIN   (r скачать w загрузить d удалять s ссылки a админ)")
+    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} {'TELEGRAM':<16} LAST LOGIN   (r скачать w загрузить d удалять s ссылки a админ)")
     for u in rows:
         last = time.strftime("%Y-%m-%d %H:%M", time.localtime(u["last_login"])) if u["last_login"] else "never"
         if u["last_ip"]:
             last += f" from {u['last_ip']}"
-        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {last}")
+        tg = ("@" + u["tg_name"] if u["tg_name"] else str(u["tg_id"])) if u["tg_id"] else "-"
+        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {tg:<16} {last}")
 
 
 def cmd_useradd(a) -> None:
@@ -559,6 +641,47 @@ def cmd_unshare(a) -> None:
     print("Ссылка отключена.")
 
 
+def cmd_tglink(a) -> None:
+    con = cli_db()
+    user = get_user(con, a.name.lower())
+    if not user:
+        die(f"user '{a.name}' does not exist")
+    code = tg_new_code(con, user["id"])
+    bot = bot_username(con)
+    if bot:
+        print(f"Откройте на телефоне (действует 10 минут):\n  https://t.me/{bot}?start={code}")
+    else:
+        print("Имя бота пока неизвестно (бот ещё не запускался). Отправьте боту команду:")
+    print(f"  /start {code}")
+
+
+def cmd_tgunlink(a) -> None:
+    con = cli_db()
+    user = get_user(con, a.name.lower())
+    if not user:
+        die(f"user '{a.name}' does not exist")
+    tg_unlink(con, user["id"])
+    print(f"Telegram отвязан от {user['name']}.")
+
+
+def cmd_config(a) -> None:
+    """Записать настройки в .env: vaultctl.py config KEY=VALUE ... (пустое значение — удалить)."""
+    updates = {}
+    pairs = a.pairs
+    if pairs == ["-"]:  # KEY=VALUE построчно из stdin — чтобы секреты не светились в списке процессов
+        pairs = [line.rstrip("\r\n") for line in sys.stdin if line.strip()]
+    for item in pairs:
+        if "=" not in item:
+            die(f"expected KEY=VALUE, got: {item}")
+        key, value = item.split("=", 1)
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            die(f"bad key: {key}")
+        if any(c in value for c in "\n\r"):
+            die("value must be one line")
+        updates[key] = value if value != "" else None
+    write_env(updates)
+
+
 def cmd_fixperms(_a) -> None:
     ids = owner_ids()
     if ids is None:
@@ -607,6 +730,16 @@ def main() -> None:
     p = sub.add_parser("unshare", help="отключить публичную ссылку")
     p.add_argument("token")
     p.set_defaults(func=cmd_unshare)
+
+    p = sub.add_parser("tglink", help="ссылка для привязки Telegram-бота")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_tglink)
+    p = sub.add_parser("tgunlink", help="отвязать Telegram от пользователя")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_tgunlink)
+    p = sub.add_parser("config", help="записать настройки в .env (KEY=VALUE)")
+    p.add_argument("pairs", nargs="+")
+    p.set_defaults(func=cmd_config)
 
     sub.add_parser("fixperms", help="вернуть владельца files/ и data/").set_defaults(func=cmd_fixperms)
 

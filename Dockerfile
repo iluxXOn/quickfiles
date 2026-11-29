@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py vaultctl.py ./
+COPY app.py vaultctl.py storage.py bot.py ./
 COPY static ./static
 
 # по умолчанию не root; docker-compose задаёт пользователя через VAULT_UID/VAULT_GID

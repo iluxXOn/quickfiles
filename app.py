@@ -13,7 +13,6 @@ import os
 import re
 import secrets
 import shutil
-import stat
 import threading
 import time
 import zipfile
@@ -28,6 +27,12 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import vaultctl as core
 
 core.load_env_into_os()
+
+import storage  # noqa: E402 — после загрузки .env
+from storage import (  # noqa: E402
+    FILES_DIR, STAGING, HttpError, clean_name, entry_info, free_name, human, inside, make_dirs,
+    move_into_place, norm, not_found, scan_dir, split_rel, storage_rel, user_root, walk,
+)
 os.umask(0o022)  # загруженные файлы: 644, папки: 755
 
 
@@ -43,23 +48,19 @@ def env_num(name: str, default: float) -> float:
         return default
 
 
-FILES_DIR = core.files_dir().resolve()
 DATA_DIR = core.data_dir().resolve()
 DB_PATH = DATA_DIR / "vault.db"
 SECRET_KEY = os.environ.get("VAULT_SECRET_KEY", "").strip()
 HOST = os.environ.get("VAULT_HOSTNAME", "vault")
 SESSION_HOURS = env_num("VAULT_SESSION_HOURS", 12)
-SHOW_HIDDEN = env_bool("VAULT_SHOW_HIDDEN")
 MAX_FAILS = int(env_num("VAULT_MAX_FAILS", 5))
 LOCK_SECONDS = int(env_num("VAULT_LOCK_MINUTES", 15) * 60)
 MAX_UPLOAD = int(env_num("VAULT_MAX_UPLOAD_GB", 0) * 1024**3)   # 0 — без ограничения
 MIN_FREE = int(env_num("VAULT_MIN_FREE_GB", 1) * 1024**3)       # сколько места всегда оставлять
 
-MAX_LIST = 5000            # максимум элементов в одной папке
 MAX_WALK = 2000            # максимум результатов find/tree
 CAT_MAX_BYTES = 512 * 1024 # cat показывает файлы до 512 КБ
 CHUNK_MAX = 64 * 1024 * 1024
-STAGING = FILES_DIR / ".vault-uploads"   # недокачанные загрузки (та же ФС, что и файлы)
 STALE_UPLOAD = 24 * 3600
 
 log = logging.getLogger("vault")
@@ -119,19 +120,24 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self';
 
 # -------------------------------------------------------------- ошибки --
 
-class HttpError(Exception):
-    def __init__(self, status: int, message: str, **extra):
-        super().__init__(message)
-        self.status = status
-        self.extra = extra
-
-
-def not_found():
-    return HttpError(404, "No such file or directory")
+def drain_body() -> None:
+    """Дочитать тело запроса, если отвечаем ошибкой, не прочитав его (например, кусок загрузки
+    с неверным offset). Иначе reverse proxy переиспользует «грязное» соединение и следующий
+    запрос получит 502."""
+    try:
+        n = request.content_length or 0
+        if 0 < n <= CHUNK_MAX:
+            request.max_content_length = CHUNK_MAX
+            while request.stream.read(1024 * 1024):
+                pass
+    except Exception:  # noqa: BLE001 — ответ об ошибке важнее
+        pass
 
 
 @app.errorhandler(HttpError)
 def _http_error(e):
+    if request.method in ("PUT", "POST"):
+        drain_body()
     return jsonify(error=str(e), **e.extra), e.status
 
 
@@ -250,19 +256,6 @@ def has(user, perm: str) -> bool:
     return perm in user["perms"] or "a" in user["perms"]
 
 
-def user_root(user) -> Path:
-    home = user["home"]
-    if not home:
-        return FILES_DIR
-    try:
-        root = FILES_DIR.joinpath(*home.split("/")).resolve(strict=True)
-    except (OSError, RuntimeError):
-        raise HttpError(404, f"your home folder /{home} does not exist")
-    if not inside(root, FILES_DIR) or not root.is_dir():
-        raise HttpError(404, f"your home folder /{home} does not exist")
-    return root
-
-
 def get_root() -> Path:
     """Корень, который видит текущий пользователь: весь files/ или его папка."""
     if "root" not in g:
@@ -277,8 +270,10 @@ def need(perms: str = ""):
         def wrapper(*args, **kwargs):
             user = current_user()
             if user is None:
+                drain_body()
                 return jsonify(error="not logged in"), 401
             if perms and not any(has(user, p) for p in perms):
+                drain_body()
                 return jsonify(error="Permission denied"), 403
             return view(*args, **kwargs)
         return wrapper
@@ -296,161 +291,25 @@ def client_ip() -> str:
 
 # ------------------------------------------------------------ файлы/пути --
 
-def is_hidden(name: str) -> bool:
-    return name.startswith(".") and not SHOW_HIDDEN
-
-
-def inside(path: Path, root: Path) -> bool:
-    return path == root or root in path.parents
-
-
-def clean_name(name: str) -> str:
-    if not name or name in (".", "..") or "/" in name or "\x00" in name or len(name.encode()) > 255:
-        raise HttpError(400, f"invalid name: {name!r}")
-    if is_hidden(name) or name == STAGING.name:
-        raise HttpError(400, f"names starting with '.' are not allowed: {name}")
-    return name
-
-
-def split_rel(rel: str) -> list:
-    parts = [p for p in (rel or "").split("/") if p not in ("", ".")]
-    for p in parts:
-        if p == ".." or "\x00" in p or is_hidden(p) or p == STAGING.name:
-            raise not_found()
-    return parts
-
-
 def resolve(rel: str) -> Path:
-    """Путь из запроса -> реальный путь внутри корня пользователя (симлинки раскрываются,
-    ведущие наружу — блокируются)."""
-    root = get_root()
-    try:
-        real = root.joinpath(*split_rel(rel)).resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        raise not_found()
-    if not inside(real, root) or inside(real, STAGING):
-        raise not_found()
-    return real
+    return storage.resolve(get_root(), rel)
 
 
 def resolve_entry(rel: str) -> Path:
-    """Сам элемент без раскрытия последнего симлинка — для rm и mv."""
-    parts = split_rel(rel)
-    if not parts:
-        raise HttpError(400, "refusing to modify your home folder itself")
-    parent = resolve("/".join(parts[:-1]))
-    entry = parent / parts[-1]
-    if not parent.is_dir() or not os.path.lexists(entry):
-        raise not_found()
-    return entry
+    return storage.resolve_entry(get_root(), rel)
 
 
 def resolve_new(rel: str) -> Path:
-    """Путь для нового элемента: родитель должен существовать."""
-    raw = [p for p in (rel or "").split("/") if p not in ("", ".")]
-    if not raw:
-        raise HttpError(400, "missing name")
-    parent = resolve("/".join(raw[:-1]))
-    if not parent.is_dir():
-        raise HttpError(400, "Not a directory")
-    return parent / clean_name(raw[-1])
-
-
-def make_dirs(base: Path, parts, limit: Path) -> Path:
-    """mkdir -p внутри limit."""
-    p = base
-    for name in parts:
-        p = p / clean_name(name)
-        if os.path.lexists(p):
-            real = p.resolve()
-            if not inside(real, limit) or not real.is_dir():
-                raise HttpError(409, f"File exists and is not a directory: {name}")
-            p = real
-        else:
-            p.mkdir(mode=0o755)
-    return p
-
-
-def storage_rel(path: Path) -> str:
-    """Путь относительно files/ (без раскрытия последнего симлинка) — так хранятся ссылки."""
-    real = path.parent.resolve() / path.name
-    try:
-        return str(real.relative_to(FILES_DIR))
-    except ValueError:
-        return ""
+    return storage.resolve_new(get_root(), rel)
 
 
 def rel_of(path: Path) -> str:
-    try:
-        return str(path.relative_to(get_root()))
-    except ValueError:
-        return path.name
-
-
-def entry_info(name: str, st: os.stat_result) -> dict:
-    is_dir = stat.S_ISDIR(st.st_mode)
-    return {
-        "name": name,
-        "type": "dir" if is_dir else "file",
-        "size": None if is_dir else st.st_size,
-        "mtime": int(st.st_mtime),
-        "mode": stat.filemode(st.st_mode),
-    }
-
-
-def scan_dir(directory: Path, root: Path, limit: int = MAX_LIST):
-    """Список (info, path, is_symlink) — папки первыми, потом файлы по имени."""
-    items = []
-    with os.scandir(directory) as it:
-        for e in it:
-            if is_hidden(e.name) or e.name == STAGING.name:
-                continue
-            try:
-                link = e.is_symlink()
-                if link and not inside(Path(e.path).resolve(strict=True), root):
-                    continue
-                st = e.stat()
-            except (OSError, RuntimeError):
-                continue
-            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                continue
-            items.append((entry_info(e.name, st), Path(e.path), link))
-            if len(items) >= limit:
-                break
-    items.sort(key=lambda x: (x[0]["type"] != "dir", x[0]["name"].casefold()))
-    return items
-
-
-def walk(directory: Path, root: Path, max_depth: int, rel=(), depth=0):
-    """Рекурсивный обход в порядке tree: (части пути, info, path, depth)."""
-    try:
-        items = scan_dir(directory, root)
-    except OSError:
-        if depth == 0:
-            raise
-        return
-    for info, path, link in items:
-        parts = rel + (info["name"],)
-        yield parts, info, path, depth
-        if info["type"] == "dir" and not link and depth + 1 < max_depth:
-            yield from walk(path, root, max_depth, parts, depth + 1)
-
-
-def norm(rel: str) -> str:
-    return "/".join(split_rel(rel))
+    return storage.rel_to(path, get_root())
 
 
 def content_disposition(filename: str) -> str:
     fallback = filename.encode("ascii", "ignore").decode().replace('"', "").replace("\\", "") or "download"
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
-
-
-def human(n: int) -> str:
-    for unit in ("B", "K", "M", "G", "T"):
-        if n < 1024 or unit == "T":
-            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
-        n /= 1024
-    return str(n)
 
 
 # --------------------------------------------------------------- страницы --
@@ -800,26 +659,6 @@ def get_upload(uid: str) -> dict:
     return it
 
 
-def free_name(parent: Path, name: str) -> Path:
-    """'photo.jpg' -> 'photo (1).jpg', 'backup.tar.gz' -> 'backup (1).tar.gz'."""
-    i = name.find(".", 1)
-    stem, ext = (name[:i], name[i:]) if i > 0 else (name, "")
-    for n in range(1, 10000):
-        candidate = parent / f"{stem} ({n}){ext}"
-        if not os.path.lexists(candidate):
-            return candidate
-    raise HttpError(409, "too many files with this name")
-
-
-def move_into_place(src: Path, dst: Path) -> None:
-    try:
-        os.replace(src, dst)
-    except OSError as e:
-        if e.errno != errno.EXDEV:
-            raise
-        shutil.move(src, dst)  # другая файловая система (например, примонтированный диск)
-
-
 @app.post("/api/upload")
 @need("w")
 def upload_start():
@@ -1007,7 +846,8 @@ def api_mv():
 
 def user_json(u) -> dict:
     return {"name": u["name"], "perms": core.fmt_perms(u["perms"]), "home": u["home"],
-            "created": u["created"], "last_login": u["last_login"], "last_ip": u["last_ip"]}
+            "created": u["created"], "last_login": u["last_login"], "last_ip": u["last_ip"],
+            "telegram": ("@" + u["tg_name"] if u["tg_name"] else "linked") if u["tg_id"] else None}
 
 
 def ensure_home(home: str) -> None:
@@ -1223,6 +1063,36 @@ def public_share(token):
     if is_dir:
         return zip_response(zip_entries(target, name, root), f"{name}.zip")
     return file_response(target, name)
+
+
+# ------------------------------------------------------------- Telegram --
+# Привязка аккаунта: сайт выдаёт одноразовую ссылку https://t.me/<бот>?start=<код>,
+# бот по ней узнаёт, какой это пользователь.
+
+@app.get("/api/telegram")
+@need()
+def api_telegram():
+    bot = core.bot_username(db())
+    u = g.user
+    return jsonify(bot=bot, linked=bool(u["tg_id"]), tg_name=u["tg_name"], upload_dir=u["tg_dir"] or "Telegram")
+
+
+@app.post("/api/telegram/link")
+@need()
+def api_telegram_link():
+    bot = core.bot_username(db())
+    if not bot:
+        raise HttpError(503, "Telegram bot is not configured on this server")
+    code = core.tg_new_code(db(), g.user["id"])
+    return jsonify(bot=bot, code=code, url=f"https://t.me/{bot}?start={code}", expires_in=core.TG_CODE_TTL)
+
+
+@app.delete("/api/telegram/link")
+@need()
+def api_telegram_unlink():
+    core.tg_unlink(db(), g.user["id"])
+    log.info("telegram unlink user=%s", g.user["name"])
+    return jsonify(ok=True)
 
 
 if __name__ == "__main__":

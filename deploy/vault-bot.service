@@ -1,0 +1,26 @@
+# Telegram-бот без Docker (файлы до 20/50 МБ через api.telegram.org). См. README.
+[Unit]
+Description=quickfiles Telegram bot
+After=network-online.target quickfiles.service
+Wants=network-online.target
+
+[Service]
+User=vault
+Group=vault
+WorkingDirectory=/opt/quickfiles
+EnvironmentFile=/opt/quickfiles/.env
+Environment=VAULT_FILES_DIR=/opt/quickfiles/files
+Environment=VAULT_DATA_DIR=/opt/quickfiles/data
+ExecStart=/opt/quickfiles/venv/bin/python bot.py
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/quickfiles
+ReadWritePaths=/opt/quickfiles/files /opt/quickfiles/data
+
+[Install]
+WantedBy=multi-user.target
