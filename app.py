@@ -6,9 +6,11 @@
 """
 import errno
 import fnmatch
-import hmac
+import html
 import logging
+import mimetypes
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -165,7 +167,7 @@ def security_headers(resp):
     resp.headers.setdefault("Content-Security-Policy", CSP)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     if request.path.startswith(("/api/", "/dl")):
@@ -176,9 +178,11 @@ def security_headers(resp):
 # ------------------------------------------------------ защита от перебора --
 
 class LoginLimiter:
-    """MAX_FAILS неудачных попыток с одного IP -> блокировка на LOCK_SECONDS."""
+    """max_fails неудачных попыток с одного IP -> блокировка на lock_seconds."""
 
-    def __init__(self):
+    def __init__(self, max_fails: int, lock_seconds: int):
+        self.max_fails = max_fails
+        self.lock_seconds = lock_seconds
         self._lock = threading.Lock()
         self._state = {}  # ip -> [попытки, время последней]
 
@@ -186,25 +190,32 @@ class LoginLimiter:
         now = time.monotonic()
         with self._lock:
             if len(self._state) > 10000:
-                self._state = {k: v for k, v in self._state.items() if now - v[1] < LOCK_SECONDS}
+                self._state = {k: v for k, v in self._state.items() if now - v[1] < self.lock_seconds}
             count, last = self._state.get(ip, (0, now))
-            if now - last >= LOCK_SECONDS:
+            if now - last >= self.lock_seconds:
                 count = 0
-            if count >= MAX_FAILS:
-                return int(LOCK_SECONDS - (now - last)) + 1
+            if count >= self.max_fails:
+                return int(self.lock_seconds - (now - last)) + 1
             self._state[ip] = [count + 1, now]  # засчитываем сразу — параллельные запросы не обойдут
             return 0
 
+    def blocked(self, ip: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            count, last = self._state.get(ip, (0, 0))
+            return count >= self.max_fails and now - last < self.lock_seconds
+
     def remaining(self, ip: str) -> int:
         with self._lock:
-            return max(0, MAX_FAILS - self._state.get(ip, (0, 0))[0])
+            return max(0, self.max_fails - self._state.get(ip, (0, 0))[0])
 
     def success(self, ip: str) -> None:
         with self._lock:
             self._state.pop(ip, None)
 
 
-limiter = LoginLimiter()
+limiter = LoginLimiter(MAX_FAILS, LOCK_SECONDS)
+bad_links = LoginLimiter(30, 15 * 60)  # перебор токенов публичных ссылок
 hash_slots = threading.BoundedSemaphore(2)  # не больше двух scrypt одновременно
 
 
@@ -239,20 +250,23 @@ def has(user, perm: str) -> bool:
     return perm in user["perms"] or "a" in user["perms"]
 
 
+def user_root(user) -> Path:
+    home = user["home"]
+    if not home:
+        return FILES_DIR
+    try:
+        root = FILES_DIR.joinpath(*home.split("/")).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise HttpError(404, f"your home folder /{home} does not exist")
+    if not inside(root, FILES_DIR) or not root.is_dir():
+        raise HttpError(404, f"your home folder /{home} does not exist")
+    return root
+
+
 def get_root() -> Path:
     """Корень, который видит текущий пользователь: весь files/ или его папка."""
     if "root" not in g:
-        home = g.user["home"]
-        if not home:
-            g.root = FILES_DIR
-        else:
-            try:
-                root = FILES_DIR.joinpath(*home.split("/")).resolve(strict=True)
-            except (OSError, RuntimeError):
-                raise HttpError(404, f"your home folder /{home} does not exist")
-            if not inside(root, FILES_DIR) or not root.is_dir():
-                raise HttpError(404, f"your home folder /{home} does not exist")
-            g.root = root
+        g.root = user_root(g.user)
     return g.root
 
 
@@ -355,6 +369,15 @@ def make_dirs(base: Path, parts, limit: Path) -> Path:
         else:
             p.mkdir(mode=0o755)
     return p
+
+
+def storage_rel(path: Path) -> str:
+    """Путь относительно files/ (без раскрытия последнего симлинка) — так хранятся ссылки."""
+    real = path.parent.resolve() / path.name
+    try:
+        return str(real.relative_to(FILES_DIR))
+    except ValueError:
+        return ""
 
 
 def rel_of(path: Path) -> str:
@@ -618,10 +641,68 @@ def download(rel=""):
     target = resolve(rel)
     name = norm(rel).rsplit("/", 1)[-1] or (user["home"].rsplit("/", 1)[-1] if user["home"] else HOST)
     if target.is_dir():
-        return zip_response(target, name)
-    log.info("download user=%s file=%s", user["name"], rel_of(target))
+        log.info("zip download user=%s dir=%s", user["name"], rel_of(target))
+        return zip_response(zip_entries(target, name, get_root()), f"{name}.zip")
+    if request.args.get("inline") == "1":
+        return inline_response(target, name)
+    if not range_continues():
+        log.info("download user=%s file=%s", user["name"], rel_of(target))
+    return file_response(target, name)
+
+
+def range_continues() -> bool:
+    """Запрос продолжает уже начатое скачивание (докачка), а не начинает новое."""
+    rng = request.headers.get("Range", "")
+    return bool(rng) and not re.match(r"^bytes=0-", rng.strip())
+
+
+def file_response(target: Path, name: str):
     # conditional=True — поддержка Range: докачка и многопоточные загрузчики.
     return send_file(target, as_attachment=True, download_name=name, conditional=True, max_age=0)
+
+
+# Типы, которые браузер может показать сам (превью). HTML/SVG никогда не отдаются inline.
+INLINE_TYPES = {
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
+    "video/mp4", "video/webm", "video/ogg", "video/quicktime", "video/x-matroska",
+    "audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/flac", "audio/mp4", "audio/aac",
+    "audio/webm", "application/pdf", "text/plain",
+}
+
+
+def inline_response(target: Path, name: str):
+    mt = mimetypes.guess_type(name)[0]
+    if mt not in INLINE_TYPES:
+        return file_response(target, name)
+    resp = send_file(target, mimetype=mt, as_attachment=False, download_name=name, conditional=True, max_age=0)
+    resp.headers["Content-Disposition"] = content_disposition(name).replace("attachment", "inline", 1)
+    if mt == "application/pdf":  # PDF показывается во встроенном окне превью на этом же сайте
+        resp.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    else:
+        resp.headers["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'"
+    return resp
+
+
+@app.get("/zip")
+def zip_selected():
+    """Несколько выбранных файлов/папок одним архивом: /zip?p=a.txt&p=photos"""
+    user = current_user()
+    if user is None:
+        return redirect("/")
+    if not has(user, "r"):
+        return jsonify(error="Permission denied: your account can't download"), 403
+    paths = request.args.getlist("p")
+    if not paths or len(paths) > 1000:
+        raise HttpError(400, "nothing selected")
+    entries = []
+    for rel in paths:
+        target = resolve(rel)
+        name = norm(rel).rsplit("/", 1)[-1] or HOST
+        entries += zip_entries(target, name, get_root()) if target.is_dir() else [(name, target, "file")]
+    name = re.sub(r"[^\w .()-]", "_", request.args.get("name", "")).strip() or "download"
+    log.info("zip download user=%s items=%d", user["name"], len(paths))
+    return zip_response(entries, f"{name}.zip")
 
 
 class _ZipSink:
@@ -648,19 +729,21 @@ class _ZipSink:
         return data
 
 
-def zip_response(base: Path, name: str) -> Response:
-    """Папка отдаётся zip-архивом «на лету», без временных файлов и без сжатия."""
-    items = list(walk(base, get_root(), 64))
-    log.info("zip download user=%s dir=%s (%d entries)", g.user["name"], name, len(items))
+def zip_entries(base: Path, name: str, root: Path) -> list:
+    """Содержимое папки для архива: [(имя в архиве, путь, тип)]."""
+    return [("/".join((name,) + parts), path, info["type"]) for parts, info, path, _d in walk(base, root, 64)]
+
+
+def zip_response(items: list, filename: str) -> Response:
+    """Отдаёт zip-архив «на лету», без временных файлов и без сжатия."""
 
     def generate():
         sink = _ZipSink()
         with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
-            for parts, info, path, _d in items:
-                arcname = "/".join((name,) + parts)
+            for arcname, path, kind in items:
                 try:
                     zi = zipfile.ZipInfo.from_file(path, arcname, strict_timestamps=False)
-                    if info["type"] == "dir":
+                    if kind == "dir":
                         zf.writestr(zi, b"")
                     else:
                         with open(path, "rb") as src, zf.open(zi, "w") as dst:
@@ -675,7 +758,7 @@ def zip_response(base: Path, name: str) -> Response:
         yield sink.take()
 
     resp = Response(generate(), mimetype="application/zip", direct_passthrough=True)
-    resp.headers["Content-Disposition"] = content_disposition(f"{name}.zip")
+    resp.headers["Content-Disposition"] = content_disposition(filename)
     return resp
 
 
@@ -883,12 +966,14 @@ def api_mkdir():
 def api_rm():
     p = json_body()
     entry = resolve_entry(str(p.get("path", "")))
+    store_path = storage_rel(entry)
     if entry.is_symlink() or not entry.is_dir():
         entry.unlink()
     elif p.get("recursive"):
         shutil.rmtree(entry)
     else:
         raise HttpError(409, "Is a directory (use rm -r)")
+    core.share_paths_removed(db(), store_path)
     log.info("rm user=%s path=%s", g.user["name"], rel_of(entry))
     return jsonify(ok=True)
 
@@ -903,7 +988,7 @@ def api_mv():
         existing = resolve(dst_rel)
     except HttpError:
         existing = None
-    if existing is not None and existing.is_dir():
+    if existing is not None and existing.is_dir() and not p.get("rename"):
         dest = existing / src.name          # mv файл папка/  -> внутрь папки
     else:
         dest = resolve_new(dst_rel)         # mv старое новое -> переименование
@@ -911,7 +996,9 @@ def api_mv():
         raise HttpError(409, f"File exists: {dest.name}")
     if src.is_dir() and not src.is_symlink() and inside(dest.parent.resolve(), src.resolve()):
         raise HttpError(400, "cannot move a folder into itself")
+    old_store = storage_rel(src)
     move_into_place(src, dest)
+    core.share_paths_moved(db(), old_store, storage_rel(dest))
     log.info("mv user=%s %s -> %s", g.user["name"], rel_of(src), rel_of(dest))
     return jsonify(ok=True, path=rel_of(dest))
 
@@ -977,6 +1064,165 @@ def api_userdel(name):
         raise HttpError(400, str(e))
     log.info("userdel by=%s user=%s", g.user["name"], name)
     return jsonify(ok=True)
+
+
+# ------------------------------------------------------- публичные ссылки --
+# /s/<token> — скачивание без входа. Ссылка работает, пока:
+#   не истёк срок, не исчерпан лимит скачиваний, а у автора ещё есть права r и s.
+
+BOT_UA = re.compile(r"bot|crawl|spider|preview|facebookexternalhit|whatsapp|telegram|slack|discord|"
+                    r"skype|viber|vkshare|embedly|iframely|linkedin", re.I)
+RESUME_WINDOW = 6 * 3600  # сколько можно докачивать одноразовую ссылку после начала скачивания
+
+
+def to_user_rel(store_path: str, user):
+    """Путь относительно files/ -> путь, как его видит пользователь (или None, если вне его папки)."""
+    home = user["home"]
+    if not home:
+        return store_path
+    if store_path == home:
+        return ""
+    if store_path.startswith(home + "/"):
+        return store_path[len(home) + 1:]
+    return None
+
+
+def share_json(s, user) -> dict:
+    return {
+        "token": s["token"], "path": to_user_rel(s["path"], user), "name": s["path"].rsplit("/", 1)[-1] or HOST,
+        "type": "dir" if FILES_DIR.joinpath(*s["path"].split("/")).is_dir() else "file",
+        "owner": s["owner"] if "owner" in s.keys() else None, "created": s["created"], "expires": s["expires"],
+        "max_downloads": s["max_downloads"], "downloads": s["downloads"], "last_download": s["last_download"],
+        "url": f"{request.host_url}s/{s['token']}",
+    }
+
+
+def can_share(user) -> bool:
+    return has(user, "s") and has(user, "r")
+
+
+@app.post("/api/shares")
+@need("s")
+def api_share_create():
+    if not can_share(g.user):
+        raise HttpError(403, "Permission denied")
+    p = json_body()
+    target = resolve(str(p.get("path", "")))
+    expires_in, max_dl = p.get("expires_in"), p.get("max_downloads")
+    if expires_in is not None and not (isinstance(expires_in, int) and 60 <= expires_in <= 10 * 365 * 86400):
+        raise HttpError(400, "bad expiry")
+    if max_dl is not None and not (isinstance(max_dl, int) and 1 <= max_dl <= 1_000_000):
+        raise HttpError(400, "bad download limit")
+    store = str(target.relative_to(FILES_DIR)) if target != FILES_DIR else ""
+    share = core.create_share(db(), store, g.user["id"],
+                              int(time.time()) + expires_in if expires_in else None, max_dl)
+    log.info("share create user=%s path=/%s expires_in=%s max=%s", g.user["name"], store, expires_in, max_dl)
+    data = share_json(share, g.user)
+    data["owner"] = g.user["name"]
+    return jsonify(data)
+
+
+@app.get("/api/shares")
+@need("s")
+def api_share_list():
+    path = request.args.get("path")
+    store = None
+    if path is not None:
+        target = resolve(path)
+        store = str(target.relative_to(FILES_DIR)) if target != FILES_DIR else ""
+    rows = core.list_shares(db(), uid=None if has(g.user, "a") else g.user["id"], path=store)
+    return jsonify(shares=[share_json(s, g.user) for s in rows])
+
+
+@app.delete("/api/shares/<token>")
+@need("s")
+def api_share_delete(token):
+    share = core.get_share(db(), token)
+    if share is None or (share["uid"] != g.user["id"] and not has(g.user, "a")):
+        raise HttpError(404, "link not found")
+    core.delete_share(db(), token)
+    log.info("share revoke user=%s path=/%s", g.user["name"], share["path"])
+    return jsonify(ok=True)
+
+
+def share_page(status: int, title: str, body: str, meta: str = "") -> Response:
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="robots" content="noindex, nofollow"><meta name="color-scheme" content="dark">'
+        f"<title>{html.escape(title)}</title>{meta}"
+        '<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">'
+        '<link rel="stylesheet" href="/static/share.css"></head>'
+        f"<body><main>{body}</main></body></html>"
+    )
+    return Response(page, status=status, mimetype="text/html")
+
+
+def gone_page(status: int = 410) -> Response:
+    url = html.escape(request.url)
+    return share_page(status, "Link expired", (
+        f'<p class="cmd"><span class="p">$</span> wget {url}</p>'
+        '<p class="err">ERROR: this link has expired or was removed.</p>'
+        '<p class="dim">Ask the person who sent it to share the file again.</p>'))
+
+
+def resolve_storage(path: str, root: Path) -> Path:
+    try:
+        real = FILES_DIR.joinpath(*split_rel(path)).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise not_found()
+    if not inside(real, root) or inside(real, STAGING):
+        raise not_found()
+    return real
+
+
+@app.route("/s/<token>", methods=["GET", "HEAD"])
+def public_share(token):
+    ip = client_ip()
+    if bad_links.blocked(ip):
+        return gone_page(429)
+    share = core.get_share(db(), token) if re.fullmatch(r"[\w-]{8,64}", token) else None
+    if share is None:
+        bad_links.begin(ip)
+        return gone_page(404)
+    now = int(time.time())
+    owner = core.get_user_by_id(db(), share["uid"])
+    if (share["expires"] and now > share["expires"]) or owner is None or not can_share(owner):
+        return gone_page()
+    try:
+        root = user_root(owner)
+        target = resolve_storage(share["path"], root)
+    except HttpError:
+        return gone_page()
+    name = share["path"].rsplit("/", 1)[-1] or HOST
+    is_dir = target.is_dir()
+    g.user = owner
+
+    if BOT_UA.search(request.headers.get("User-Agent", "")):
+        # превью для мессенджеров — не считается скачиванием
+        desc = "folder · downloads as .zip" if is_dir else f"{human(target.stat().st_size)} · shared file"
+        meta = (f'<meta property="og:title" content="{html.escape(name)}">'
+                f'<meta property="og:description" content="{html.escape(desc)}">'
+                f'<meta property="og:site_name" content="{html.escape(HOST)}">')
+        return share_page(200, name, f'<p class="cmd"><span class="p">$</span> wget {html.escape(request.url)}</p>'
+                                     f'<p><b>{html.escape(name)}</b> <span class="dim">· {html.escape(desc)}</span></p>', meta)
+
+    limit, used, last = share["max_downloads"], share["downloads"], share["last_download"]
+    available = limit is None or used < limit
+    resuming_ok = bool(last) and now - last < RESUME_WINDOW and (limit is None or used <= limit)
+    if request.method == "GET" and not range_continues():
+        cur = db().execute(
+            "UPDATE shares SET downloads = downloads + 1, last_download = ? "
+            "WHERE token = ? AND (max_downloads IS NULL OR downloads < max_downloads)", (now, token))
+        if cur.rowcount == 0:
+            return gone_page()
+        log.info("share download link=%s… path=/%s by=%s ip=%s", token[:6], share["path"], owner["name"], ip)
+    elif not (available or resuming_ok):
+        return gone_page()
+
+    if is_dir:
+        return zip_response(zip_entries(target, name, root), f"{name}.zip")
+    return file_response(target, name)
 
 
 if __name__ == "__main__":

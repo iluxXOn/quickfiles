@@ -1,0 +1,16 @@
+/* страница для истёкших ссылок и превью в мессенджерах */
+:root { color-scheme: dark; }
+html, body { margin: 0; background: #0c0c0c; color: #cccccc; }
+body {
+  font: 15px/1.6 "JetBrains Mono", "Fira Code", "Cascadia Mono", "Ubuntu Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+main { max-width: 640px; width: 100%; overflow-wrap: anywhere; }
+.cmd .p { color: #8ae234; font-weight: 700; }
+.err { color: #ff6b62; }
+.dim { color: #7a7a7a; }
+b { color: #f2f2f2; }

@@ -10,12 +10,14 @@
   python3 vaultctl.py usermod [-p ПРАВА] [-d ПАПКА] ИМЯ
   python3 vaultctl.py passwd ИМЯ                    задать пароль (например, если забыли)
   python3 vaultctl.py userdel ИМЯ
+  python3 vaultctl.py shares                        публичные ссылки на файлы
+  python3 vaultctl.py unshare ТОКЕН                 отключить ссылку
   python3 vaultctl.py fixperms                      вернуть правильного владельца files/ и data/
 
 Права — буквы:  r скачивание · w загрузка и создание папок · d удаление и переименование
-                a администратор (= все права + управление пользователями)
+                s публичные ссылки на файлы (нужно и r) · a администратор (= всё + пользователи)
   useradd -p r anna          только скачивание
-  useradd -p rw bob          скачивание и загрузка, без удаления
+  useradd -p rws bob         скачивание, загрузка и ссылки, без удаления
   useradd -p w -d inbox ivan только загрузка, и видит лишь папку files/inbox
 """
 import argparse
@@ -37,10 +39,10 @@ ENV_FILE = BASE_DIR / ".env"
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 MIN_PASSWORD_LEN = 8
 
-PERMS = "rwda"
-PERM_NAMES = {"r": "download", "w": "upload", "d": "delete", "a": "admin"}
-PERM_ALIASES = {"read": "r", "download": "r", "write": "w", "upload": "w",
-                "delete": "d", "modify": "d", "admin": "a", "all": "a"}
+PERMS = "rwdsa"
+PERM_NAMES = {"r": "download", "w": "upload", "d": "delete", "s": "share", "a": "admin"}
+PERM_ALIASES = {"read": "r", "download": "r", "write": "w", "upload": "w", "delete": "d",
+                "modify": "d", "share": "s", "link": "s", "links": "s", "admin": "a", "all": "a"}
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 
 
@@ -96,15 +98,19 @@ def parse_perms(text: str) -> str:
             if ch in PERMS:
                 found.add(ch)
             elif ch != "-":
-                raise ValueError(f"unknown permission '{ch}' (use r, w, d, a)")
+                raise ValueError(f"unknown permission '{ch}' (use r, w, d, s, a)")
     if "a" in found:
         found = set(PERMS)
     if not found & {"r", "w"}:
         raise ValueError("a user needs at least r (download) or w (upload)")
+    if "s" in found and "r" not in found:
+        raise ValueError("s (share links) also needs r (download)")
     return "".join(c for c in PERMS if c in found)
 
 
 def fmt_perms(perms: str) -> str:
+    if "a" in perms:
+        return PERMS
     return "".join(c if c in perms else "-" for c in PERMS)
 
 
@@ -147,6 +153,17 @@ CREATE TABLE IF NOT EXISTS users (
     last_login  INTEGER,
     last_ip     TEXT
 );
+CREATE TABLE IF NOT EXISTS shares (
+    token          TEXT    PRIMARY KEY,     -- часть публичной ссылки /s/<token>
+    path           TEXT    NOT NULL,        -- путь относительно files/
+    uid            INTEGER NOT NULL,        -- кто создал ссылку
+    created        INTEGER NOT NULL,
+    expires        INTEGER,                 -- NULL — бессрочно
+    max_downloads  INTEGER,                 -- NULL — без ограничения
+    downloads      INTEGER NOT NULL DEFAULT 0,
+    last_download  INTEGER
+);
+CREATE INDEX IF NOT EXISTS shares_path ON shares (path);
 """
 
 
@@ -222,10 +239,54 @@ def delete_user(con, name: str) -> None:
     if "a" in user["perms"] and admin_count(con) <= 1:
         raise ValueError("cannot delete the last admin")
     con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+    con.execute("DELETE FROM shares WHERE uid = ?", (user["id"],))  # его ссылки перестают работать
 
 
 def record_login(con, uid: int, ip: str) -> None:
     con.execute("UPDATE users SET last_login = ?, last_ip = ? WHERE id = ?", (int(time.time()), ip, uid))
+
+
+# ------------------------------------------------------- публичные ссылки --
+
+def create_share(con, path: str, uid: int, expires=None, max_downloads=None):
+    token = secrets.token_urlsafe(12)  # 96 бит — подобрать невозможно
+    con.execute("INSERT INTO shares (token, path, uid, created, expires, max_downloads) VALUES (?, ?, ?, ?, ?, ?)",
+                (token, path, uid, int(time.time()), expires, max_downloads))
+    return get_share(con, token)
+
+
+def get_share(con, token: str):
+    return con.execute("SELECT * FROM shares WHERE token = ?", (token,)).fetchone()
+
+
+def list_shares(con, uid=None, path=None):
+    sql = "SELECT s.*, u.name AS owner FROM shares s LEFT JOIN users u ON u.id = s.uid WHERE 1=1"
+    args = []
+    if uid is not None:
+        sql += " AND s.uid = ?"
+        args.append(uid)
+    if path is not None:
+        sql += " AND s.path = ?"
+        args.append(path)
+    return con.execute(sql + " ORDER BY s.created DESC", args).fetchall()
+
+
+def delete_share(con, token: str) -> None:
+    con.execute("DELETE FROM shares WHERE token = ?", (token,))
+
+
+def share_paths_moved(con, old: str, new: str) -> None:
+    """Файл/папку переименовали или переместили — ссылки едут следом."""
+    for row in con.execute("SELECT token, path FROM shares").fetchall():
+        p = row["path"]
+        if p == old or p.startswith(old + "/"):
+            con.execute("UPDATE shares SET path = ? WHERE token = ?", (new + p[len(old):], row["token"]))
+
+
+def share_paths_removed(con, path: str) -> None:
+    for row in con.execute("SELECT token, path FROM shares").fetchall():
+        if row["path"] == path or row["path"].startswith(path + "/"):
+            delete_share(con, row["token"])
 
 
 # ------------------------------------------------------------------ .env --
@@ -398,9 +459,9 @@ def cmd_init(a) -> None:
     data_dir().mkdir(mode=0o700, exist_ok=True)
     con = open_db(create=True)
     if get_user(con, admin):
-        update_user(con, admin, perms="rwda", password=password)
+        update_user(con, admin, perms="a", password=password)
     else:
-        create_user(con, admin, password, "rwda")
+        create_user(con, admin, password, "a")
     con.close()
     fix_owner(files_dir(), data_dir(), db_path())
 
@@ -416,7 +477,7 @@ def cmd_init(a) -> None:
 def cmd_users(_a) -> None:
     con = cli_db()
     rows = list_users(con)
-    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} LAST LOGIN")
+    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} LAST LOGIN   (r скачать w загрузить d удалять s ссылки a админ)")
     for u in rows:
         last = time.strftime("%Y-%m-%d %H:%M", time.localtime(u["last_login"])) if u["last_login"] else "never"
         if u["last_ip"]:
@@ -477,6 +538,27 @@ def cmd_userdel(a) -> None:
     print(f"Пользователь {a.name} удалён.")
 
 
+def cmd_shares(_a) -> None:
+    con = cli_db()
+    rows = list_shares(con)
+    if not rows:
+        print("Публичных ссылок нет.")
+        return
+    print(f"{'TOKEN':<18} {'OWNER':<12} {'DOWNLOADS':<10} {'EXPIRES':<17} PATH")
+    for s in rows:
+        exp = time.strftime("%Y-%m-%d %H:%M", time.localtime(s["expires"])) if s["expires"] else "never"
+        dl = f"{s['downloads']}/{s['max_downloads']}" if s["max_downloads"] else str(s["downloads"])
+        print(f"{s['token']:<18} {s['owner'] or '?':<12} {dl:<10} {exp:<17} /{s['path']}")
+
+
+def cmd_unshare(a) -> None:
+    con = cli_db()
+    if not get_share(con, a.token):
+        die(f"no such link: {a.token}")
+    delete_share(con, a.token)
+    print("Ссылка отключена.")
+
+
 def cmd_fixperms(_a) -> None:
     ids = owner_ids()
     if ids is None:
@@ -501,7 +583,7 @@ def main() -> None:
     sub.add_parser("users", help="список пользователей").set_defaults(func=cmd_users)
 
     p = sub.add_parser("useradd", help="создать пользователя")
-    p.add_argument("-p", "--perms", default="r", help="права: r, w, d, a (по умолчанию r)")
+    p.add_argument("-p", "--perms", default="r", help="права: r, w, d, s, a (по умолчанию r)")
     p.add_argument("-d", "--home", default="", help="папка внутри files/, которой ограничен пользователь")
     p.add_argument("name")
     p.set_defaults(func=cmd_useradd)
@@ -520,6 +602,11 @@ def main() -> None:
     p.add_argument("-y", "--yes", action="store_true", help="не спрашивать подтверждение")
     p.add_argument("name")
     p.set_defaults(func=cmd_userdel)
+
+    sub.add_parser("shares", help="список публичных ссылок").set_defaults(func=cmd_shares)
+    p = sub.add_parser("unshare", help="отключить публичную ссылку")
+    p.add_argument("token")
+    p.set_defaults(func=cmd_unshare)
 
     sub.add_parser("fixperms", help="вернуть владельца files/ и data/").set_defaults(func=cmd_fixperms)
 

@@ -9,18 +9,21 @@
   <title>vault</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/term.js" defer></script>
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/js/main.js"></script>
 </head>
 <body>
-  <main id="term" aria-label="Terminal">
+  <!-- вход: стилизован под терминал -->
+  <main id="term" aria-label="Login">
     <div id="out" role="log" aria-live="polite"></div>
     <div id="line" hidden>
       <span id="prompt"></span><span id="fake-cursor" class="fake-cursor" hidden></span><input id="cmd" type="text"
         autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
-        enterkeyhint="enter" aria-label="Command input">
+        enterkeyhint="go" aria-label="Login">
     </div>
   </main>
-  <div id="drop" hidden><div class="drop-box">drop files to upload into <span id="drop-path">~</span></div></div>
-  <noscript><p class="noscript">vault: this terminal needs JavaScript.</p></noscript>
+  <!-- файловый менеджер (собирается в static/js/drive.js) -->
+  <div id="app" hidden></div>
+  <noscript><p class="noscript">vault: this page needs JavaScript.</p></noscript>
 </body>
 </html>
