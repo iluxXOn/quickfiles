@@ -19,12 +19,14 @@ import threading
 import time
 import zipfile
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from flask import Flask, Response, g, jsonify, redirect, request, send_file, send_from_directory, session
+from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory, session
+from werkzeug.datastructures import ContentRange
+from werkzeug.http import is_resource_modified
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import vaultctl as core
@@ -33,6 +35,8 @@ from i18n import LANGS, M, Size, norm_lang, tr
 core.load_env_into_os()
 
 import storage  # noqa: E402 — после загрузки .env
+import vaultcrypt  # noqa: E402
+from vaultcrypt import CryptoError  # noqa: E402
 from storage import (  # noqa: E402
     FILES_DIR, STAGING, HttpError, clean_name, entry_info, free_name, inside, make_dirs,
     move_into_place, norm, not_found, scan_dir, split_rel, storage_rel, user_root, walk,
@@ -97,6 +101,17 @@ def _startup_checks() -> bool:
             f.unlink(missing_ok=True)
     else:
         log.warning("files dir %s is read-only: uploads are disabled", FILES_DIR)
+    con = core.open_db(DB_PATH)
+    try:
+        state = vaultcrypt.setup(con, create=writable)
+    finally:
+        con.close()
+    if state == "ok":
+        log.info("encryption: key %s loaded%s", vaultcrypt.STATE["key_id"],
+                 "" if vaultcrypt.encrypt_new() else " (VAULT_ENCRYPTION=off: new files are stored unencrypted)")
+    elif state != "off":
+        log.error("encryption: %s. Encrypted files cannot be opened until the key file is restored.",
+                  vaultcrypt.STATE["message"])
     return writable
 
 
@@ -167,6 +182,12 @@ def _os_error(e):
         return err("The server disk is full", 507)
     log.exception("os error")
     return jsonify(error=e.strerror or "I/O error"), 500
+
+
+@app.errorhandler(CryptoError)
+def _crypto_error(e):
+    log.error("decryption failed: %s", e)
+    return err("The file cannot be decrypted: the encryption key is missing or wrong, or the file is damaged", 503)
 
 
 # ---------------------------------------------- заголовки и защита CSRF --
@@ -370,6 +391,8 @@ def me():
             data["free"] = shutil.disk_usage(FILES_DIR).free
     except HttpError as e:
         data["home_error"] = e.text(req_lang())
+    if has(user, "a"):
+        data["encryption"] = encryption_brief()
     return jsonify(data)
 
 
@@ -446,7 +469,7 @@ def api_ls():
     if target.is_dir():
         return jsonify(kind="dir", path=norm(rel), entries=[i for i, _p, _l in scan_dir(target, get_root())])
     name = norm(rel).rsplit("/", 1)[-1]
-    return jsonify(kind="file", path=norm(rel), entry=entry_info(name, target.stat()))
+    return jsonify(kind="file", path=norm(rel), entry=entry_info(name, target.stat(), target))
 
 
 @app.get("/api/stat")
@@ -455,7 +478,7 @@ def api_stat():
     rel = request.args.get("path", "")
     target = resolve(rel)
     name = norm(rel).rsplit("/", 1)[-1] or (g.user["home"].rsplit("/", 1)[-1] if g.user["home"] else HOST)
-    return jsonify(entry_info(name, target.stat()))
+    return jsonify(entry_info(name, target.stat(), target))
 
 
 @app.get("/api/df")
@@ -471,10 +494,10 @@ def api_cat():
     target = resolve(request.args.get("path", ""))
     if target.is_dir():
         raise HttpError(400, "This is a folder")
-    size = target.stat().st_size
+    size = vaultcrypt.plain_size(target)
     if size > CAT_MAX_BYTES:
         raise HttpError(400, M("The file is too large to preview ({0}) — download it", Size(size)))
-    data = target.read_bytes()
+    data = vaultcrypt.read_all(target, CAT_MAX_BYTES)
     if b"\x00" in data[:8192]:
         raise HttpError(400, "This is not a text file — download it")
     return jsonify(text=data.decode("utf-8", errors="replace"))
@@ -534,9 +557,46 @@ def range_continues() -> bool:
     return bool(rng) and not re.match(r"^bytes=0-", rng.strip())
 
 
+def send_plain(target: Path, name: str, mimetype: str | None = None, inline: bool = False) -> Response:
+    """Отдать файл хранилища (зашифрованный — расшифровывая на лету). Поддерживает Range
+    (докачка, перемотка видео, многопоточные загрузчики), If-Range, ETag и Last-Modified."""
+    st = target.stat()
+    size = vaultcrypt.plain_size(target, st)
+    etag = f"{st.st_mtime_ns:x}-{size:x}"   # не от inode: после шифрования «на месте» содержимое то же
+    modified = datetime.fromtimestamp(int(st.st_mtime), tz=timezone.utc)
+    rv = Response(mimetype=mimetype or mimetypes.guess_type(name)[0] or "application/octet-stream",
+                  direct_passthrough=True)
+    rv.set_etag(etag)
+    rv.last_modified = modified
+    rv.accept_ranges = "bytes"
+    rv.cache_control.no_cache = True
+    disposition = content_disposition(name)
+    rv.headers["Content-Disposition"] = disposition.replace("attachment", "inline", 1) if inline else disposition
+    if not is_resource_modified(request.environ, etag=etag, last_modified=modified):
+        rv.status_code = 304
+        return rv
+    start, end = 0, size
+    rng = request.range
+    if rng is not None:
+        ir = request.if_range
+        fresh = (ir.etag is None and ir.date is None) or ir.etag == etag or (
+            ir.date is not None and ir.etag is None and int(st.st_mtime) <= ir.date.timestamp())
+        if fresh and len(rng.ranges) == 1:
+            r = rng.range_for_length(size)
+            if r is None:
+                rv.status_code = 416
+                rv.headers["Content-Range"] = f"bytes */{size}"
+                return rv
+            start, end = r
+            rv.status_code = 206
+            rv.content_range = ContentRange("bytes", start, end, size)
+    rv.content_length = end - start
+    rv.response = vaultcrypt.iter_range(target, start, end)
+    return rv
+
+
 def file_response(target: Path, name: str):
-    # conditional=True — поддержка Range: докачка и многопоточные загрузчики.
-    return send_file(target, as_attachment=True, download_name=name, conditional=True, max_age=0)
+    return send_plain(target, name, "application/octet-stream")
 
 
 # Типы, которые браузер может показать сам (превью). HTML/SVG никогда не отдаются inline.
@@ -552,8 +612,7 @@ def inline_response(target: Path, name: str):
     mt = mimetypes.guess_type(name)[0]
     if mt not in INLINE_TYPES:
         return file_response(target, name)
-    resp = send_file(target, mimetype=mt, as_attachment=False, download_name=name, conditional=True, max_age=0)
-    resp.headers["Content-Disposition"] = content_disposition(name).replace("attachment", "inline", 1)
+    resp = send_plain(target, name, mt, inline=True)
     if mt == "application/pdf":  # PDF показывается во встроенном окне превью на этом же сайте
         resp.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
         resp.headers["X-Frame-Options"] = "SAMEORIGIN"
@@ -624,12 +683,13 @@ def zip_response(items: list, filename: str) -> Response:
                     if kind == "dir":
                         zf.writestr(zi, b"")
                     else:
-                        with open(path, "rb") as src, zf.open(zi, "w") as dst:
+                        zi.file_size = vaultcrypt.plain_size(path)
+                        with vaultcrypt.open_file(path) as src, zf.open(zi, "w") as dst:
                             while chunk := src.read(1024 * 1024):
                                 dst.write(chunk)
                                 if len(sink.buf) >= 256 * 1024:
                                     yield sink.take()
-                except OSError as e:
+                except (OSError, CryptoError) as e:
                     log.warning("zip: skip %s: %s", arcname, e)
                 if sink.buf:
                     yield sink.take()
@@ -671,6 +731,14 @@ class Uploads:
 uploads = Uploads()
 
 
+def new_part(uid: str):
+    """Файл недокачанной загрузки. Если шифрование включено, он сразу пишется зашифрованным:
+    открытый текст не попадает на диск даже временно."""
+    STAGING.mkdir(exist_ok=True)
+    part = STAGING / f"{uid}.part"
+    return part, vaultcrypt.new_writer(part)
+
+
 def get_upload(uid: str) -> dict:
     it = uploads.items.get(uid)
     if it is None or it["uid"] != g.user["id"]:
@@ -707,13 +775,12 @@ def upload_start():
     mtime = p.get("mtime")
     mtime = int(mtime) if isinstance(mtime, (int, float)) and 0 < mtime < 2**33 else None
     uid = secrets.token_urlsafe(18)
-    part = STAGING / f"{uid}.part"
-    part.touch()
+    part, writer = new_part(uid)
     with uploads.lock:
         uploads.items[uid] = {
             "id": uid, "uid": g.user["id"], "dir": dest_dir, "parts": parts, "size": size, "offset": 0,
             "mtime": mtime, "overwrite": bool(p.get("overwrite")) and has(g.user, "d"),
-            "part": part, "t": time.time(), "lock": threading.Lock(),
+            "part": part, "w": writer, "t": time.time(), "lock": threading.Lock(),
         }
     return jsonify(id=uid, offset=0, chunk=CHUNK_MAX)
 
@@ -736,7 +803,8 @@ def write_chunk(it: dict) -> int:
     if length > CHUNK_MAX:
         raise HttpError(413, "File chunk is too large")
     with it["lock"]:
-        current = it["part"].stat().st_size
+        w = it["w"]
+        current = w.size
         if offset < 0 or offset > current:
             raise HttpError(409, "Offset mismatch", offset=current)
         if offset + length > it["size"]:
@@ -744,15 +812,13 @@ def write_chunk(it: dict) -> int:
         request.max_content_length = CHUNK_MAX
         stream = request.stream
         written = 0
-        with open(it["part"], "r+b") as f:
-            f.truncate(offset)  # повтор куска: отбрасываем то, что могло дописаться в прошлый раз
-            f.seek(offset)
-            while written < length:
-                buf = stream.read(min(1024 * 1024, length - written))
-                if not buf:
-                    break
-                f.write(buf)
-                written += len(buf)
+        w.rewind(offset)  # повтор куска: отбрасываем то, что могло дописаться в прошлый раз
+        while written < length:
+            buf = stream.read(min(1024 * 1024, length - written))
+            if not buf:
+                break
+            w.write(buf)
+            written += len(buf)
         it["offset"] = offset + written
         it["t"] = time.time()
     if written != length:
@@ -773,11 +839,12 @@ def upload_done(uid):
 def place_upload(it: dict, limit: Path):
     """Докачанный файл — на своё место. Возвращает (путь, переименован, перезаписан)."""
     with it["lock"]:
-        have = it["part"].stat().st_size
+        have = it["w"].size
         if have != it["size"]:
             raise HttpError(409, "The file was not uploaded completely", offset=have)
         if not it["dir"].is_dir():
             raise HttpError(409, "The destination folder was deleted")
+        it["w"].finish()
         renamed = overwritten = False
         with uploads.move_lock:
             parent = make_dirs(it["dir"], it["parts"][:-1], limit)
@@ -1072,7 +1139,7 @@ def public_share(token):
         # превью для мессенджеров — не считается скачиванием
         lang = req_lang()
         desc = (tr("folder · downloads as a .zip", lang) if is_dir
-                else tr(M("{0} · file", Size(target.stat().st_size)), lang))
+                else tr(M("{0} · file", Size(vaultcrypt.plain_size(target))), lang))
         meta = (f'<meta property="og:title" content="{html.escape(name)}">'
                 f'<meta property="og:description" content="{html.escape(desc)}">'
                 f'<meta property="og:site_name" content="{html.escape(HOST)}">')
@@ -1320,16 +1387,14 @@ def api_transfer_start(token):
         title = " ".join(x for x in (time.strftime("%Y-%m-%d"), t["label"].replace("/", "-").lstrip(".")) if x)
         folder = free_name(base, clean_name(title))
         folder.mkdir(mode=0o755)
-        STAGING.mkdir(exist_ok=True)
         items = []
         for name, size, mtime in names:
             uid = secrets.token_urlsafe(18)
-            part = STAGING / f"{uid}.part"
-            part.touch()
+            part, writer = new_part(uid)
             items.append({
                 "id": uid, "uid": None, "tid": t["id"], "dir": folder, "parts": [name], "size": size, "offset": 0,
                 "mtime": int(mtime) if isinstance(mtime, (int, float)) and 0 < mtime < 2**33 else None,
-                "overwrite": False, "part": part, "t": time.time(), "lock": threading.Lock(),
+                "overwrite": False, "part": part, "w": writer, "t": time.time(), "lock": threading.Lock(),
             })
         with uploads.lock:
             for it in items:
@@ -1499,6 +1564,62 @@ def _janitor() -> None:
 
 if WRITABLE:
     threading.Thread(target=_janitor, name="transfers-cleanup", daemon=True).start()
+
+
+# ------------------------------------------------------------ шифрование --
+# Файлы на диске зашифрованы (vaultcrypt.py). Администратор видит состояние и может скачать
+# резервную копию ключа: без неё при потере папки data/ файлы не восстановить.
+
+META_KEY_SAVED = "enc_key_saved"
+
+
+def encryption_brief() -> dict:
+    state = vaultcrypt.STATE["state"]
+    return {"state": state,
+            "backup_needed": state == "ok" and not core.meta_get(db(), META_KEY_SAVED)}
+
+
+@app.get("/api/encryption")
+@need("a")
+def api_encryption():
+    sw = vaultcrypt.SWEEP
+    data = encryption_brief()
+    data.update(
+        key_id=vaultcrypt.STATE.get("key_id"), encrypt_new=vaultcrypt.encrypt_new(),
+        key_saved=core.meta_get(db(), META_KEY_SAVED), algorithm="AES-256-GCM",
+        sweep={k: sw[k] for k in ("running", "last", "took", "encrypted", "encrypted_bytes",
+                                  "plain", "plain_bytes", "converted")},
+        errors=[{"path": storage.rel_to(Path(path), FILES_DIR), "error": e} for path, e in sw["errors"][:20]],
+        error_count=len(sw["errors"]),
+    )
+    return jsonify(data)
+
+
+@app.post("/api/encryption/key")
+@need("a")
+def api_encryption_key():
+    """Резервная копия ключа — только после повторного ввода пароля."""
+    ip = client_ip()
+    wait = limiter.begin(ip)
+    if wait:
+        raise HttpError(429, "Too many attempts, try again later", retry_after=wait)
+    with hash_slots:
+        if not core.verify_password(str(json_body().get("password", "")), g.user["pw"]):
+            raise HttpError(403, "The current password is wrong")
+    limiter.success(ip)
+    try:
+        key = vaultcrypt.master_key()
+    except CryptoError:
+        raise HttpError(409, "The encryption key is not loaded") from None
+    core.meta_set(db(), META_KEY_SAVED, int(time.time()))
+    log.warning("encryption key backup downloaded by=%s ip=%s", g.user["name"], ip)
+    resp = Response(vaultcrypt.key_file_text(key), mimetype="text/plain")
+    resp.headers["Content-Disposition"] = content_disposition(f"{HOST}-encryption-key.txt")
+    return resp
+
+
+if WRITABLE:
+    vaultcrypt.start_sweeper(FILES_DIR, lock=uploads.move_lock, min_free=MIN_FREE, log=log)
 
 
 # ------------------------------------------------------------- Telegram --

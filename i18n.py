@@ -166,6 +166,10 @@ RU = {
     "Ask the person who sent it to share the file again.": "Попросите того, кто её прислал, поделиться файлом ещё раз.",
     "folder · downloads as a .zip": "папка · скачивается архивом .zip",
     "{0} · file": "{0} · файл",
+    # шифрование
+    "The file cannot be decrypted: the encryption key is missing or wrong, or the file is damaged":
+        "Файл не расшифровать: ключ шифрования потерян или не тот, либо файл повреждён",
+    "The encryption key is not loaded": "Ключ шифрования не загружен",
     # передачи
     "Invalid size limit": "Неверный лимит размера",
     "Transfer not found": "Передача не найдена",

@@ -70,7 +70,7 @@ printf '%squickfiles%s — установка на %s\n' "$B" "$N" "${PRETTY_NAM
 step "Системные пакеты"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl ca-certificates git python3 iproute2 qrencode >/dev/null
+apt-get install -y -qq curl ca-certificates git python3 python3-cryptography iproute2 qrencode >/dev/null
 ok "curl, git, python3, qrencode установлены"
 
 # ================================================================ docker --
@@ -365,6 +365,8 @@ cat <<EOF
 $( [[ $PROFILES == *bot* ]] && printf '  Telegram-бот:    %shttps://t.me/%s%s\n' "$B" "${BOT_USER:-?}" "$N" )
   Файлы на сервере: ${PROJECT_DIR}/files
   Пользователи:    на сайте → Users   (или python3 vaultctl.py users)
+  Шифрование:      файлы на диске зашифрованы. ${B}Сохраните копию ключа${N} вне сервера:
+                   на сайте → меню аккаунта → Шифрование   (или python3 vaultctl.py key)
 
   Полезные команды (из ${PROJECT_DIR}):
     docker compose ps                 состояние

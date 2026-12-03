@@ -12,6 +12,7 @@
 """
 import asyncio
 import html
+import io
 import logging
 import os
 import re
@@ -30,6 +31,7 @@ import vaultctl as core
 core.load_env_into_os()
 
 import storage  # noqa: E402 — после загрузки .env
+import vaultcrypt  # noqa: E402
 from i18n import M, Size, norm_lang, plural, tr  # noqa: E402
 from storage import FILES_DIR, STAGING, HttpError  # noqa: E402
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update  # noqa: E402
@@ -49,6 +51,8 @@ HOST = os.environ.get("VAULT_HOSTNAME", "vault")
 _domain = os.environ.get("DOMAIN", "")
 PUBLIC_URL = (os.environ.get("VAULT_PUBLIC_URL") or (f"https://{_domain}" if _domain and _domain != ":80" else "")).rstrip("/")
 MIN_FREE = int(float(os.environ.get("VAULT_MIN_FREE_GB", "1") or 1) * 1024**3)
+# общая папка со своим Bot API сервером (режим --local): через неё отдаются расшифрованные копии файлов
+TGAPI_DIR = Path(os.environ.get("TG_API_DIR", "/var/lib/telegram-bot-api"))
 DEFAULT_DIR = "Telegram"   # куда сохранять присланные файлы, пока пользователь не выбрал другую папку
 PAGE = 8                   # строк в списке файлов
 
@@ -438,11 +442,12 @@ async def show_file(update, ctx, user, root, rel: str, edit: bool = True, note: 
         await show_folder(update, ctx, user, root, rel, 0, edit)
         return
     st = path.stat()
+    size = vaultcrypt.plain_size(path, st)
     name = rel.rsplit("/", 1)[-1]
     me = ref(ctx, rel)
     rows = []
     if can(user, "r"):
-        too_big = st.st_size > SEND_LIMIT
+        too_big = size > SEND_LIMIT
         rows.append([Btn("⬇️ Скачать" + (" (ссылкой)" if too_big else ""), callback_data=f"get:{me}")])
     if can(user, "s") and can(user, "r"):
         rows.append([Btn("🔗 Поделиться ссылкой", callback_data=f"sh:{me}")])
@@ -451,7 +456,7 @@ async def show_file(update, ctx, user, root, rel: str, edit: bool = True, note: 
     rows.append([Btn("« Назад", callback_data=f"ls:{ref(ctx, parent(rel))}:0")])
     date = datetime.fromtimestamp(st.st_mtime).strftime("%d.%m.%Y %H:%M")
     text = (f"{note}{icon_for(name)} <b>{esc(name)}</b>\n"
-            f"{storage.human_long(st.st_size)} · {date}\n"
+            f"{storage.human_long(size)} · {date}\n"
             f"📂 <code>{esc(label(parent(rel)))}</code>")
     await reply(update, text, InlineKeyboardMarkup(rows), edit=edit)
 
@@ -491,7 +496,9 @@ async def send_file(update, ctx, user, root, rel: str):
         await q.answer()
         await show_folder(update, ctx, user, root, rel, 0)
         return
-    size = path.stat().st_size
+    encrypted, size = vaultcrypt.file_info(path)
+    if encrypted:
+        ensure_key()
     if size > SEND_LIMIT:
         await q.answer()
         if can(user, "s"):
@@ -505,12 +512,40 @@ async def send_file(update, ctx, user, root, rel: str):
         return
     await q.answer("Отправляю…")
     await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_DOCUMENT)
-    # в режиме --local библиотека передаёт серверу путь file:///files/..., и он читает файл с диска сам
-    await ctx.bot.send_document(
-        update.effective_chat.id, document=path, filename=name,
-        caption=f"{icon_for(name)} {esc(label(rel))}", parse_mode=ParseMode.HTML,
-        read_timeout=3600, write_timeout=3600, connect_timeout=30)
+    tmp_dir = None
+    try:
+        if not encrypted:
+            # в режиме --local библиотека передаёт серверу путь file:///files/..., и он читает файл с диска сам
+            document = path
+        elif LOCAL:
+            # файл на диске зашифрован: Bot API серверу отдаём расшифрованную копию и сразу её удаляем
+            tmp_dir = TGAPI_DIR / "vault-send" / secrets.token_hex(8)
+            tmp_dir.mkdir(parents=True, mode=0o755)
+            document = tmp_dir / safe_filename(name, "file")
+            await asyncio.to_thread(decrypt_copy, path, document)
+        else:
+            document = await asyncio.to_thread(vaultcrypt.read_all, path)   # до 50 МБ — в памяти
+        await ctx.bot.send_document(
+            update.effective_chat.id, document=document, filename=name,
+            caption=f"{icon_for(name)} {esc(label(rel))}", parse_mode=ParseMode.HTML,
+            read_timeout=3600, write_timeout=3600, connect_timeout=30)
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     log.info("download (telegram) user=%s file=%s size=%d", user["name"], rel, size)
+
+
+def ensure_key() -> None:
+    """Ключ мог появиться после запуска бота (его создаёт сайт) — перечитать."""
+    if vaultcrypt.STATE["state"] != "ok":
+        with db() as con:
+            vaultcrypt.setup(con, create=False)
+
+
+def decrypt_copy(src: Path, dst: Path) -> None:
+    with vaultcrypt.open_file(src) as r, open(dst, "wb") as out:
+        os.chmod(dst, 0o644)   # Bot API сервер работает под своим пользователем
+        shutil.copyfileobj(r, out, 1024 * 1024)
 
 
 async def share_menu(update, ctx, user, root, rel: str):
@@ -558,6 +593,11 @@ async def do_delete(update, ctx, user, root, rel: str):
 
 
 # ------------------------------------------------------------ загрузка --
+
+def save_from(src: Path, part: Path) -> None:
+    with open(src, "rb") as f:
+        vaultcrypt.write_stream(f, part)
+
 
 def pick_attachment(msg):
     stamp = (msg.date or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
@@ -607,6 +647,7 @@ async def on_file(update, ctx, user, root):
         dest = ensure_dir(root, dest_rel)
     except HttpError:
         dest_rel, dest = "", root
+    ensure_key()
     status = await msg.reply_text(f"⏳ Получаю <b>{esc(name)}</b> ({storage.human_long(size)})…",
                                   parse_mode=ParseMode.HTML, reply_to_message_id=msg.message_id)
     STAGING.mkdir(exist_ok=True)
@@ -615,30 +656,33 @@ async def on_file(update, ctx, user, root):
         tg_file = await ctx.bot.get_file(att.file_id, read_timeout=3600)
         src = Path(tg_file.file_path or "")
         if LOCAL and src.is_absolute():
-            # свой Bot API сервер уже скачал файл в общую папку — забираем и удаляем его копию
-            await asyncio.to_thread(shutil.copyfile, src, part)
+            # свой Bot API сервер уже скачал файл в общую папку — забираем (шифруя) и удаляем его копию
+            await asyncio.to_thread(save_from, src, part)
             try:
                 src.unlink()
             except OSError:
                 pass
         else:
-            await tg_file.download_to_drive(part, read_timeout=600)
+            # до 20 МБ: скачиваем в память и сразу пишем зашифрованным — открытый текст на диск не попадает
+            data = await tg_file.download_as_bytearray(read_timeout=600)
+            await asyncio.to_thread(vaultcrypt.write_stream, io.BytesIO(data), part)
         final = storage.free_name(dest, name)
         storage.move_into_place(part, final)
         os.chmod(final, 0o644)
         chown(final)
-    except (TelegramError, OSError, HttpError) as e:
+    except (TelegramError, OSError, HttpError, vaultcrypt.CryptoError) as e:
         part.unlink(missing_ok=True)
         log.warning("upload (telegram) failed user=%s file=%s: %s", user["name"], name, e)
         await status.edit_text(f"❌ Не удалось сохранить {esc(name)}: {esc(e)}", parse_mode=ParseMode.HTML)
         return
     rel = join(dest_rel, final.name)
-    log.info("upload (telegram) user=%s file=%s size=%d", user["name"], rel, final.stat().st_size)
+    saved = vaultcrypt.plain_size(final)
+    log.info("upload (telegram) user=%s file=%s size=%d", user["name"], rel, saved)
     rows = [[Btn("📂 Открыть папку", callback_data=f"ls:{ref(ctx, dest_rel)}:0")]]
     if can(user, "s") and can(user, "r"):
         rows[0].insert(0, Btn("🔗 Ссылка", callback_data=f"sh:{ref(ctx, rel)}"))
     renamed = f"\n(имя было занято — сохранено как «{esc(final.name)}»)" if final.name != name else ""
-    await status.edit_text(f"✅ Сохранено: <code>{esc(label(rel))}</code> · {storage.human_long(final.stat().st_size)}{renamed}",
+    await status.edit_text(f"✅ Сохранено: <code>{esc(label(rel))}</code> · {storage.human_long(saved)}{renamed}",
                            parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -802,8 +846,10 @@ def wait_for_api(url: str, timeout: int = 90) -> None:
 def main() -> None:
     if not TOKEN:
         sys.exit("bot: TG_BOT_TOKEN is not set. Run ./install.sh (Telegram step) or add it to .env")
-    with closing(core.open_db(create=True)):
-        pass  # создать/обновить таблицы
+    with closing(core.open_db(create=True)) as con:   # создать/обновить таблицы
+        state = vaultcrypt.setup(con, create=False)     # ключ создаёт сайт при первом запуске
+    if state not in ("ok", "off"):
+        log.error("encryption: %s — encrypted files cannot be sent", vaultcrypt.STATE["message"])
     builder = (ApplicationBuilder().token(TOKEN).post_init(post_init).concurrent_updates(8)
                .connect_timeout(20).read_timeout(60).write_timeout(60))
     if API_URL:

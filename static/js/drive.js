@@ -1,7 +1,7 @@
 // Файловый менеджер в духе Google Drive: папки, загрузка, ссылки, пользователи.
 import {
   h, api, errText, qs, dlUrl, humanSize, fmtDate, fmtDateTime, fmtIn, kindOf, previewKind,
-  copyText, THEMES, applyTheme, getTheme, AuthLost,
+  copyText, THEMES, applyTheme, getTheme, AuthLost, triggerAuthLost,
 } from './util.js';
 import { t, tp, tn, quote, lang, setLang, LANGS } from './i18n.js';
 import { icon } from './icons.js';
@@ -76,6 +76,7 @@ export function startDrive(me, cbs) {
   if (!location.hash.startsWith('#/')) history.replaceState(null, '', '#/f/');
   route();
   loadStorage();
+  renderNotice();
 }
 
 export function stopDrive() {
@@ -136,7 +137,8 @@ function buildShell() {
     },
     onclick: (e) => { if (!e.target.closest('.row, .card, button, a, input') && D.selected.size) clearSelection(); },
   });
-  const main = h('main', { class: 'main' }, bar, content);
+  const notice = h('div', { class: 'notice', hidden: true });
+  const main = h('main', { class: 'main' }, notice, bar, content);
   const toasts = h('div', { class: 'toasts', 'aria-live': 'polite' });
   refs.toasts = toasts;
   const uploader = createUploader({ toast, onFileDone: onUploadDone });
@@ -147,7 +149,7 @@ function buildShell() {
   const app = document.getElementById('app');
   fill(app, top, side, main, scrim, uploader.el, fab, drop);
   document.body.append(toasts); // поверх диалогов
-  refs = { app, top, side, nav, storage, bar, content, search, uploader, drop, toasts };
+  refs = { app, top, side, nav, storage, notice, bar, content, search, uploader, drop, toasts };
 }
 
 function updateNav() {
@@ -561,6 +563,7 @@ function openAccountMenu(anchor) {
     '-',
     { icon: 'key', label: t('Change password'), run: safe(changeOwnPassword) },
     { icon: 'send', label: t('Telegram bot'), run: safe(telegramDialog) },
+    isAdmin() ? { icon: 'shield', label: t('Encryption'), run: safe(encryptionDialog) } : null,
     ...THEMES.map((th) => ({ icon: th === theme ? 'check' : 'palette', checked: th === theme, label: t('Theme: {0}', THEME_NAMES[th] || th), run: () => applyTheme(th) })),
     '-',
     ...LANGS.map(([code, name]) => ({ icon: code === lang ? 'check' : 'globe', checked: code === lang, label: name, run: () => { if (code !== lang) setLang(code); } })),
@@ -581,7 +584,7 @@ function toast(text, kind = '') {
 }
 
 // ============================================================== dialogs
-function dialog({ title, body, actions = [], wide = false, onClose }) {
+function dialog({ title, body, actions = [], wide = false, onClose, autofocus = true }) {
   let closed = false;
   const close = (value) => {
     if (closed) return;
@@ -617,6 +620,7 @@ function dialog({ title, body, actions = [], wide = false, onClose }) {
   D.openDialogs.push(close);
   document.addEventListener('keydown', onEsc, true);
   requestAnimationFrame(() => {
+    if (!autofocus) { form.tabIndex = -1; form.focus({ preventScroll: true }); return; }
     const f = form.querySelector('input:not([type=checkbox]):not([readonly]), select, .btn.primary');
     if (f) f.focus();
   });
@@ -1331,6 +1335,152 @@ async function telegramDialog() {
     }, 3000);
   }
   render(first.data);
+}
+
+// ============================================================ encryption
+// Файлы на диске зашифрованы. Администратор видит состояние и сохраняет резервную копию ключа.
+
+/** Полоса над списком файлов: ключ не сохранён или с ним беда. Только для администратора. */
+function renderNotice() {
+  const n = refs.notice;
+  const enc = isAdmin() && D.me && D.me.encryption;
+  const bad = enc && (enc.state === 'missing' || enc.state === 'mismatch');
+  const show = enc && (bad || (enc.backup_needed && !D.noticeHidden));
+  n.hidden = !show;
+  n.classList.toggle('danger', !!bad);
+  if (!show) { fill(n); return; }
+  fill(n,
+    icon('shield'),
+    h('span', { class: 'notice-text', text: bad
+      ? t('Problem with the encryption key: encrypted files cannot be opened.')
+      : t('Save a backup of the encryption key. Without it the files cannot be recovered if the server data is lost.') }),
+    h('button', { class: 'btn sm', type: 'button', onclick: safe(encryptionDialog) }, bad ? t('Details') : t('Save the key…')),
+    bad ? null : h('button', {
+      class: 'icon-btn sm', type: 'button', 'aria-label': t('Hide'), title: t('Hide'),
+      onclick: () => { D.noticeHidden = true; renderNotice(); },
+    }, icon('close')));
+}
+
+async function encryptionDialog() {
+  const r = await api('/api/encryption');
+  if (!r.ok) { toast(errText(r), 'err'); return; }
+  const e = r.data;
+  const sw = e.sweep;
+  const working = e.state === 'ok' && e.encrypt_new;
+  const STATUS = {
+    ok: e.encrypt_new
+      ? t('File contents are stored encrypted on the disk ({0}). File and folder names stay readable.', e.algorithm)
+      : t('Encryption is turned off (VAULT_ENCRYPTION=off): new files are stored unencrypted. Files encrypted earlier still open as usual.'),
+    off: t('Encryption is not set up: the storage is read-only, so the key could not be created.'),
+    missing: t('The encryption key file is missing on the server. Encrypted files cannot be opened until the key is put back.'),
+    mismatch: t('The key file on the server is not the key the files were encrypted with. Encrypted files cannot be opened.'),
+  };
+  const kv = (k, v) => [h('dt', { text: k }), h('dd', {}, v)];
+  let progress;
+  if (sw.last == null) progress = t('The first check runs a few seconds after the server starts.');
+  else if (!sw.plain) progress = t('All files are encrypted.');
+  else progress = t('Files copied to the server directly (for example, by scp) are encrypted automatically a couple of minutes after they appear.');
+  const stats = h('dl', { class: 'kv' },
+    kv(t('Key ID'), h('code', { text: e.key_id || '—' })),
+    sw.last != null ? kv(t('Encrypted'), `${tp(sw.encrypted, 'file')} · ${humanSize(sw.encrypted_bytes)}`) : null,
+    sw.last != null && sw.plain ? kv(t('Not encrypted yet'), `${tp(sw.plain, 'file')} · ${humanSize(sw.plain_bytes)}`) : null,
+    sw.last != null ? kv(t('Last check'), sw.running ? t('in progress…') : fmtDateTime(sw.last)) : null);
+
+  const errors = e.error_count ? h('div', { class: 'enc-errors' },
+    h('div', { class: 'sub-title', text: t('Could not be encrypted: {0}', e.error_count) }),
+    h('ul', {}, e.errors.map((x) => h('li', {}, h('code', { text: '/' + x.path }), h('span', { class: 'muted', text: ` — ${x.error}` })))),
+    h('div', { class: 'hint', text: t('Usually it is the file owner or permissions. On the server: python3 vaultctl.py fixperms') })) : null;
+
+  const keyPart = h('div', { class: 'enc-key' });
+  if (e.state === 'ok') renderKeyForm();
+  else if (e.state !== 'off') {
+    fill(keyPart,
+      h('div', { class: 'sub-title', text: t('How to fix') }),
+      h('p', { class: 'muted', text: t('Put the key backup into the file data/vault.key on the server (permissions 600) and restart the site:') }),
+      h('pre', { class: 'creds', text: 'chmod 600 data/vault.key\ndocker compose restart' }));
+  }
+
+  function renderKeyForm() {
+    // не <form>: диалог сам является формой, а вложенные формы недопустимы
+    const err = h('div', { class: 'field-err', role: 'alert' });
+    let busy = false;
+    const save = safe(async () => {
+      if (busy) return;
+      if (!pw.value) { err.textContent = t('Enter your password'); pw.focus(); return; }
+      busy = true;
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/encryption/key', {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store',
+          headers: { 'X-Vault': '1', 'X-Lang': lang, 'Content-Type': 'application/json', Accept: 'text/plain, application/json' },
+          body: JSON.stringify({ password: pw.value }),
+        }).catch(() => { throw new Error(t('Connection to the server was lost')); });
+        if (!res.ok) {
+          let data = {};
+          try { data = await res.json(); } catch { /* not json */ }
+          if (res.status === 401) { triggerAuthLost(); return; }
+          err.textContent = errText({ status: res.status, data });
+          pw.select();
+          return;
+        }
+        const text = await res.text();
+        const cd = res.headers.get('Content-Disposition') || '';
+        const name = (/filename="([^"]+)"/.exec(cd) || [])[1] || 'vault-key.txt';
+        saveText(text, name);
+        if (D.me.encryption) D.me.encryption.backup_needed = false;
+        renderNotice();
+        fill(keyPart,
+          h('div', { class: 'enc-saved' }, icon('check'), h('span', {}, tn('Key saved as {0}', h('code', { text: name })))),
+          h('p', { class: 'muted', text: t('Move this file to a password manager or a USB stick and delete it from the Downloads folder. Anyone with this key and a copy of the files can read them.') }),
+          h('pre', { class: 'creds enc-keytext', text }),
+          h('div', { class: 'tg-actions' },
+            h('button', {
+              class: 'btn', type: 'button',
+              onclick: safe(async () => { await copyText(text); toast(t('Copied')); }),
+            }, icon('copy'), t('Copy')),
+            h('button', { class: 'btn', type: 'button', onclick: () => saveText(text, name) }, icon('download'), t('Download again'))));
+      } finally {
+        busy = false;
+        btn.disabled = false;
+      }
+    });
+    const pw = h('input', {
+      class: 'field', type: 'password', autocomplete: 'current-password',
+      onkeydown: (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); save(); } },
+    });
+    const btn = h('button', { class: 'btn primary', type: 'button', onclick: save }, icon('download'), t('Download key'));
+    const form = h('div', { class: 'enc-form' },
+      h('label', { class: 'lbl' }, h('span', { text: t('Your password') }), h('div', { class: 'with-btn' }, pw, btn)), err);
+    fill(keyPart,
+      h('div', { class: 'sub-title', text: t('Key backup') }),
+      h('p', { class: 'muted', text: t('Keep a copy of the key outside this server, in a password manager or on a USB stick. If the server data folder is lost or damaged, the files can only be recovered with this key.') }),
+      e.key_saved
+        ? h('div', { class: 'hint', text: t('A backup was last downloaded {0}.', fmtDateTime(e.key_saved)) })
+        : h('div', { class: 'enc-warn' }, icon('shield'), h('span', { text: t('No backup of the key has been saved yet.') })),
+      form);
+  }
+
+  dialog({
+    title: t('Encryption'),
+    wide: true,
+    autofocus: false,   // не открывать клавиатуру на телефоне и не прокручивать мимо состояния
+    body: h('div', { class: 'enc-body' },
+      h('div', { class: `enc-status${working ? '' : ' bad'}` }, icon(working ? 'check' : 'shield'), h('span', { text: STATUS[e.state] || e.state })),
+      e.state !== 'off' ? stats : null,
+      working ? h('p', { class: 'hint', text: progress }) : null,
+      errors, keyPart),
+    actions: [{ label: t('Close'), value: null }],
+  });
+}
+
+/** Отдать текст как файл (ключ скачивается через fetch, чтобы пароль не попал в адрес). */
+function saveText(text, name) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  const a = h('a', { href: url, download: name, hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 async function logout() {

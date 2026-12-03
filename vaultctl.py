@@ -15,6 +15,13 @@
   python3 vaultctl.py tglink ИМЯ                    ссылка для привязки Telegram-бота к пользователю
   python3 vaultctl.py tgunlink ИМЯ                  отвязать Telegram
   python3 vaultctl.py fixperms                      вернуть правильного владельца files/ и data/
+  python3 vaultctl.py key                           ключ шифрования — сохраните его копию!
+  python3 vaultctl.py encrypt                       зашифровать то, что ещё не зашифровано (сайт делает это сам)
+  python3 vaultctl.py export ПУТЬ КУДА              расшифрованная копия файла или папки из files/
+  python3 vaultctl.py decrypt-all                   снять шифрование со всех файлов
+
+Команды encrypt, export и decrypt-all нужен пакет cryptography: apt install python3-cryptography
+(или запускайте их в контейнере: docker compose exec vault python vaultctl.py ...).
 
 Права — буквы:  r скачивание · w загрузка и создание папок · d удаление и переименование
                 s публичные ссылки на файлы (нужно и r) · a администратор (= всё + пользователи)
@@ -617,11 +624,15 @@ def cmd_init(a) -> None:
         update_user(con, admin, perms="a", password=password)
     else:
         create_user(con, admin, password, "a")
+    key_file = ensure_key(con, st.st_uid, st.st_gid)
     con.close()
     fix_owner(files_dir(), data_dir(), db_path())
 
     print(f"\nГотово. Настройки: {ENV_FILE}, пользователи: {db_path()}")
     print(f"Администратор: {admin} (все права). Остальных пользователей можно создать на сайте в разделе Users.")
+    if key_file:
+        print(f"Файлы на диске шифруются. Ключ: {key_file}\n"
+              "  ВАЖНО: сохраните копию ключа (python3 vaultctl.py key) — без него файлы не восстановить.")
     if https:
         print(f"Сайт будет доступен по адресу https://{domain}")
     else:
@@ -766,6 +777,138 @@ def cmd_fixperms(_a) -> None:
     print(f"Владелец files/ и data/ теперь uid={ids[0]} gid={ids[1]}")
 
 
+# ------------------------------------------------------------ шифрование --
+
+def ensure_key(con, uid=None, gid=None):
+    """Создать ключ шифрования, если его ещё нет и файлы им ещё не шифровались. Возвращает путь."""
+    import vaultcrypt
+    path = vaultcrypt.key_path()
+    try:
+        key = vaultcrypt.read_key(path)
+    except vaultcrypt.CryptoError as e:
+        print(f"ВНИМАНИЕ: {e}")
+        return path
+    if key is None and meta_get(con, vaultcrypt.META_KEY_ID) is None:
+        key = vaultcrypt.create_key(path, uid, gid)
+        meta_set(con, vaultcrypt.META_KEY_ID, vaultcrypt.key_id(key))
+    return path
+
+
+def crypto_ready(need_lib: bool = True):
+    """Загрузить ключ (сверив с базой) для команд, которые шифруют или расшифровывают."""
+    load_env_into_os()
+    import vaultcrypt
+    if need_lib:
+        import importlib.util
+        if importlib.util.find_spec("cryptography") is None:
+            die("нужен пакет cryptography: apt install python3-cryptography\n"
+                "  или запустите команду в контейнере: docker compose exec vault python vaultctl.py ...")
+    state = vaultcrypt.setup(cli_db(), create=False)
+    if state != "ok":
+        die(vaultcrypt.STATE["message"] or f"ключа шифрования нет ({vaultcrypt.key_path()})")
+    return vaultcrypt
+
+
+def cmd_key(_a) -> None:
+    load_env_into_os()
+    import vaultcrypt
+    path = vaultcrypt.key_path()
+    try:
+        key = vaultcrypt.read_key(path)
+    except vaultcrypt.CryptoError as e:
+        die(str(e))
+    expected = meta_get(cli_db(), vaultcrypt.META_KEY_ID)
+    if key is None:
+        if expected:
+            die(f"файла ключа {path} нет, а файлы зашифрованы ключом {expected}.\n"
+                "  Положите в этот файл резервную копию ключа (те же строки, что выдавала эта команда).")
+        die(f"ключа ещё нет: он появится при первом запуске сайта ({path})")
+    if expected and expected != vaultcrypt.key_id(key):
+        print(f"ВНИМАНИЕ: файлы были зашифрованы другим ключом ({expected}), этот — {vaultcrypt.key_id(key)}.\n")
+    print(f"Ключ шифрования ({path}).\n"
+          "Сохраните весь блок ниже в менеджер паролей или на флешку — не на этом же сервере.\n"
+          "Без ключа зашифрованные файлы восстановить невозможно. Чтобы вернуть ключ, положите\n"
+          f"эти строки в файл {path} (права 600) и перезапустите: docker compose restart\n")
+    print(vaultcrypt.key_file_text(key), end="")
+
+
+def _progress(path, size):
+    print(f"  {path} ({human_size(size)})", flush=True)
+
+
+def cmd_encrypt(a) -> None:
+    vc = crypto_ready()
+    print(f"Шифрую файлы в {files_dir()} ...")
+    res = vc.sweep(files_dir(), min_age=0 if a.now else 60, progress=_progress)
+    print(f"Зашифровано сейчас: {res['converted']}. Всего зашифрованных файлов: {res['encrypted']}, "
+          f"не зашифровано: {res['plain']}.")
+    for path, e in res["errors"]:
+        print(f"  не удалось: {path}: {e}")
+    if res["plain"] and not res["errors"] and not a.now:
+        print("Файлы, которые менялись меньше минуты назад, пропущены (может, их ещё закачивают). "
+              "Повторите позже или с --now.")
+
+
+def cmd_decrypt_all(a) -> None:
+    vc = crypto_ready()
+    if vc.encrypt_new():
+        die("сначала выключите шифрование, иначе сайт зашифрует файлы снова:\n"
+            "  python3 vaultctl.py config VAULT_ENCRYPTION=off && docker compose up -d")
+    if not a.yes and not confirm("Все файлы будут храниться на диске без шифрования. Продолжить? [y/N] "):
+        return
+    res = vc.sweep(files_dir(), min_age=0, encrypt=False, progress=_progress)
+    print(f"Расшифровано: {res['converted']}. Осталось зашифрованных: {res['encrypted']}.")
+    for path, e in res["errors"]:
+        print(f"  не удалось: {path}: {e}")
+
+
+def cmd_export(a) -> None:
+    vc = crypto_ready()
+    root = files_dir().resolve()
+    src = Path(a.src)
+    src = (src if src.is_absolute() else root / src).resolve()
+    if src != root and root not in src.parents:
+        die(f"{a.src}: путь должен быть внутри {root}")
+    if not src.exists():
+        die(f"{a.src}: нет такого файла или папки")
+    dest = Path(a.dest)
+    if src.is_file():
+        out = dest / src.name if dest.is_dir() else dest
+        _export_file(vc, src, out)
+        print(f"Готово: {out}")
+        return
+    base = dest / src.name if dest.exists() else dest
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        target = base / Path(dirpath).relative_to(src)
+        target.mkdir(parents=True, exist_ok=True)
+        for name in filenames:
+            if not name.startswith("."):
+                _export_file(vc, Path(dirpath, name), target / name)
+                count += 1
+    print(f"Готово: {count} файлов в {base}")
+
+
+def _export_file(vc, src: Path, out: Path) -> None:
+    if out.exists():
+        die(f"{out} уже существует")
+    print(f"  {src.relative_to(files_dir().resolve())}", flush=True)
+    st = src.stat()
+    with vc.open_file(src) as r, open(out, "xb") as f:
+        while data := r.read(1024 * 1024):
+            f.write(data)
+    os.utime(out, (st.st_atime, st.st_mtime))
+
+
+def human_size(n: int) -> str:
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if n < 1024 or unit == "ТБ":
+            return f"{n:.0f} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="vaultctl.py", description="vault: настройка и пользователи",
@@ -816,6 +959,18 @@ def main() -> None:
     p.set_defaults(func=cmd_config)
 
     sub.add_parser("fixperms", help="вернуть владельца files/ и data/").set_defaults(func=cmd_fixperms)
+
+    sub.add_parser("key", help="ключ шифрования: показать, чтобы сохранить копию").set_defaults(func=cmd_key)
+    p = sub.add_parser("encrypt", help="зашифровать файлы, которые ещё не зашифрованы")
+    p.add_argument("--now", action="store_true", help="не пропускать файлы, изменённые меньше минуты назад")
+    p.set_defaults(func=cmd_encrypt)
+    p = sub.add_parser("export", help="расшифрованная копия файла или папки из files/")
+    p.add_argument("src", help="путь внутри files/, например Документы/отчёт.pdf")
+    p.add_argument("dest", help="куда положить копию")
+    p.set_defaults(func=cmd_export)
+    p = sub.add_parser("decrypt-all", help="снять шифрование со всех файлов (сначала VAULT_ENCRYPTION=off)")
+    p.add_argument("-y", "--yes", action="store_true", help="не спрашивать подтверждение")
+    p.set_defaults(func=cmd_decrypt_all)
 
     args = parser.parse_args()
     args.func(args)

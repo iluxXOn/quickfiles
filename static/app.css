@@ -663,3 +663,40 @@ a.btn { text-decoration: none; }
 @media (max-width: 760px) and (pointer: fine) {
   .meta-m { display: block; }
 }
+
+/* шифрование */
+.notice { display: flex; align-items: center; gap: 10px; padding: 8px 12px 8px 20px; border-bottom: 1px solid var(--line); background: var(--panel-2); color: var(--bold); }
+.notice[hidden] { display: none; }
+.notice > .ic { flex: none; color: var(--warn); }
+.notice.danger > .ic { color: var(--danger); }
+.notice.danger { background: rgba(255, 107, 98, 0.08); }
+.notice-text { flex: 1; min-width: 0; }
+.btn.sm { height: 30px; padding: 0 12px; }
+.enc-body { display: flex; flex-direction: column; gap: 14px; }
+.enc-body p { margin: 0; }
+.enc-status { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--row-sel-line); border-radius: 10px; background: var(--row-sel); color: var(--bold); }
+.enc-status .ic { flex: none; color: var(--accent); }
+.enc-status.bad { border-color: var(--danger); background: rgba(255, 107, 98, 0.08); }
+.enc-status.bad .ic { color: var(--danger); }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; }
+.kv dt { color: var(--dim); }
+.kv dd { margin: 0; color: var(--bold); overflow-wrap: anywhere; }
+.kv code { color: var(--accent); }
+.enc-errors ul { margin: 6px 0; padding-left: 20px; max-height: 160px; overflow: auto; }
+.enc-errors code { color: var(--path); overflow-wrap: anywhere; }
+.enc-key { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 14px; }
+.enc-key:empty { display: none; }
+.enc-warn { display: flex; align-items: center; gap: 8px; color: var(--warn); }
+.enc-warn .ic { width: 18px; height: 18px; flex: none; }
+.enc-keytext { font-size: 12.5px; }
+.enc-saved { display: flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 700; }
+.enc-saved .ic { width: 18px; height: 18px; flex: none; }
+.enc-saved code { overflow-wrap: anywhere; }
+.modal:focus { outline: none; }
+@media (max-width: 760px) {
+  .notice { padding-left: 14px; flex-wrap: wrap; }
+  .notice-text { flex-basis: calc(100% - 40px); }
+  .enc-form .with-btn { flex-direction: column; }
+  .kv { grid-template-columns: 1fr; gap: 0; }
+  .kv dd { margin-bottom: 8px; }
+}

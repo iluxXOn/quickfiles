@@ -11,6 +11,7 @@ import stat
 import unicodedata
 from pathlib import Path
 
+import vaultcrypt
 import vaultctl as core
 from i18n import M, human_size, tr
 
@@ -158,12 +159,13 @@ def rel_to(path: Path, root: Path) -> str:
         return path.name
 
 
-def entry_info(name: str, st: os.stat_result) -> dict:
+def entry_info(name: str, st: os.stat_result, path: Path | None = None) -> dict:
+    """path нужен для файлов: размер зашифрованного файла показывается как размер содержимого."""
     is_dir = stat.S_ISDIR(st.st_mode)
     return {
         "name": name,
         "type": "dir" if is_dir else "file",
-        "size": None if is_dir else st.st_size,
+        "size": None if is_dir else (vaultcrypt.plain_size(path, st) if path is not None else st.st_size),
         "mtime": int(st.st_mtime),
         "mode": stat.filemode(st.st_mode),
     }
@@ -185,7 +187,7 @@ def scan_dir(directory: Path, root: Path, limit: int = MAX_LIST):
                 continue
             if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
                 continue
-            items.append((entry_info(e.name, st), Path(e.path), link))
+            items.append((entry_info(e.name, st, Path(e.path)), Path(e.path), link))
             if len(items) >= limit:
                 break
     items.sort(key=lambda x: (x[0]["type"] != "dir", x[0]["name"].casefold()))
