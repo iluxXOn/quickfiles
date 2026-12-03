@@ -1,0 +1,86 @@
+/* Страница «передачи» (/u/<token>): гость отправляет файлы и получает ссылку на скачивание. */
+body.send-page {
+  display: grid;
+  place-items: start center;
+  padding: 6vh 16px 32px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.send-card {
+  width: min(640px, 100%);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.send-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.send-head .brand { width: auto; }
+.send-head .brand-name { display: inline; } /* в app.css на телефоне имя скрыто — тут оставляем */
+.lang-switch.inline { position: static; }
+.send-body { display: flex; flex-direction: column; gap: 14px; padding: 22px 22px 26px; }
+.send-body p { margin: 0; }
+.send-body h1 { margin: 0; color: var(--bold); font-size: 20px; }
+.send-label { color: var(--accent); font-weight: 700; overflow-wrap: anywhere; }
+.small { font-size: 12.5px; }
+.cmd .p { color: var(--accent); font-weight: 700; }
+
+.send-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 30px 16px;
+  border: 1.5px dashed var(--line-2);
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: var(--fg);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+.send-drop .ic { color: var(--accent); }
+.send-drop:hover, .send-drop.over { border-color: var(--accent); background: var(--row-sel); }
+.send-drop:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.pick-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; max-height: 46vh; overflow: auto; }
+.pick-list li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 4px 4px 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.pick-list .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-list .sz { white-space: nowrap; font-size: 12.5px; }
+.pick-list.sending li { grid-template-columns: 20px minmax(0, 1fr) auto; row-gap: 4px; padding: 8px 6px; }
+.pick-list.sending .meter-bar { grid-column: 2 / -1; }
+.pick-list li.done .meter-bar span { background: var(--ok); }
+
+.send-meter { display: flex; flex-direction: column; gap: 6px; }
+.meter-bar { height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; }
+.meter-bar.thin { height: 3px; }
+.meter-bar span { display: block; width: 0; height: 100%; background: var(--accent); transition: width .2s; }
+.send-meter.over .meter-bar span { background: var(--danger); }
+
+.send-btn { align-self: flex-start; }
+.send-ok { display: flex; align-items: center; gap: 10px; color: var(--ok); }
+.send-ok .ic { width: 28px; height: 28px; }
+.send-body .link-box .field { min-width: 0; }
+
+@media (max-width: 600px) {
+  body.send-page { padding: 0; place-items: stretch; }
+  .send-card { border: 0; border-radius: 0; box-shadow: none; min-height: 100dvh; }
+  .send-body { padding: 18px 16px 24px; }
+  .send-btn { align-self: stretch; justify-content: center; }
+  .send-body .link-box { flex-direction: column; }
+}

@@ -14,3 +14,23 @@ main { max-width: 640px; width: 100%; overflow-wrap: anywhere; }
 .err { color: #ff6b62; }
 .dim { color: #7a7a7a; }
 b { color: #f2f2f2; }
+
+/* страница скачивания передачи (/t/<token>) */
+h1 { margin: 6px 0 2px; color: #f2f2f2; font-size: 20px; }
+.files { margin: 18px 0; padding: 0; list-style: none; border-top: 1px solid #24282b; }
+.files li { display: flex; align-items: center; gap: 12px; padding: 9px 2px; border-bottom: 1px solid #24282b; }
+.files .nm { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.files .sz { white-space: nowrap; font-size: 13px; }
+a { color: #8ae234; }
+.files .dl { white-space: nowrap; text-decoration: none; }
+.files .dl:hover { text-decoration: underline; }
+.btn {
+  display: inline-block;
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: #8ae234;
+  color: #0b1006;
+  font-weight: 700;
+  text-decoration: none;
+}
+.btn:hover { filter: brightness(1.08); }

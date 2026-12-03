@@ -6,6 +6,8 @@
 """
 import errno
 import fnmatch
+import hashlib
+import hmac
 import html
 import logging
 import mimetypes
@@ -16,6 +18,7 @@ import shutil
 import threading
 import time
 import zipfile
+from contextlib import closing
 from datetime import timedelta
 from functools import wraps
 from pathlib import Path
@@ -321,7 +324,10 @@ def rel_of(path: Path) -> str:
 
 
 def content_disposition(filename: str) -> str:
-    fallback = filename.encode("ascii", "ignore").decode().replace('"', "").replace("\\", "") or "download"
+    fallback = filename.encode("ascii", "ignore").decode().replace('"', "").replace("\\", "").strip()
+    stem, dot, ext = fallback.rpartition(".")
+    if not re.search(r"[A-Za-z0-9]", stem if dot else fallback):  # имя было не латиницей: «Отчёт.pdf» -> download.pdf
+        fallback = "download" + (f".{ext}" if dot and ext else "")
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
@@ -715,7 +721,11 @@ def upload_start():
 @app.put("/api/upload/<uid>")
 @need("w")
 def upload_chunk(uid):
-    it = get_upload(uid)
+    return jsonify(offset=write_chunk(get_upload(uid)))
+
+
+def write_chunk(it: dict) -> int:
+    """Записывает кусок из тела запроса в .part-файл загрузки. Возвращает новый offset."""
     try:
         offset = int(request.args.get("offset", "-1"))
     except ValueError:
@@ -747,13 +757,21 @@ def upload_chunk(uid):
         it["t"] = time.time()
     if written != length:
         raise HttpError(400, "The chunk was not received completely", offset=it["offset"])
-    return jsonify(offset=it["offset"])
+    return it["offset"]
 
 
 @app.post("/api/upload/<uid>/done")
 @need("w")
 def upload_done(uid):
     it = get_upload(uid)
+    dest, renamed, overwritten = place_upload(it, get_root())
+    log.info("upload user=%s file=%s size=%d%s", g.user["name"], rel_of(dest), it["size"],
+             " (overwrite)" if overwritten else "")
+    return jsonify(name=dest.name, path=rel_of(dest), renamed=renamed, overwritten=overwritten)
+
+
+def place_upload(it: dict, limit: Path):
+    """Докачанный файл — на своё место. Возвращает (путь, переименован, перезаписан)."""
     with it["lock"]:
         have = it["part"].stat().st_size
         if have != it["size"]:
@@ -762,7 +780,7 @@ def upload_done(uid):
             raise HttpError(409, "The destination folder was deleted")
         renamed = overwritten = False
         with uploads.move_lock:
-            parent = make_dirs(it["dir"], it["parts"][:-1], get_root())
+            parent = make_dirs(it["dir"], it["parts"][:-1], limit)
             dest = parent / it["parts"][-1]
             if os.path.lexists(dest):
                 if it["overwrite"] and dest.is_file() and not dest.is_symlink():
@@ -775,10 +793,8 @@ def upload_done(uid):
         if it["mtime"]:
             os.utime(dest, (time.time(), it["mtime"]))
     with uploads.lock:
-        uploads.items.pop(uid, None)
-    log.info("upload user=%s file=%s size=%d%s", g.user["name"], rel_of(dest), it["size"],
-             " (overwrite)" if overwritten else "")
-    return jsonify(name=dest.name, path=rel_of(dest), renamed=renamed, overwritten=overwritten)
+        uploads.items.pop(it["id"], None)
+    return dest, renamed, overwritten
 
 
 @app.delete("/api/upload/<uid>")
@@ -1079,6 +1095,410 @@ def public_share(token):
     if is_dir:
         return zip_response(zip_entries(target, name, root), f"{name}.zip")
     return file_response(target, name)
+
+
+# ------------------------------------------------------------- передачи --
+# Администратор создаёт ссылку /u/<token>. Человек без аккаунта отправляет по ней файлы (один раз,
+# в пределах лимита) и получает ссылку на скачивание /t/<dl_token>, которую можно переслать кому угодно.
+# Через заданное число дней ссылка перестаёт работать, а файлы удаляются сами.
+
+TRANSFER_SIZES_GB = (1, 5, 20)
+TRANSFER_MAX_FILES = 1000
+TRANSFER_STALE = 3600          # отправитель пропал больше часа назад — ссылку можно начать заново
+transfer_lock = threading.Lock()
+
+
+def transfer_json(t) -> dict:
+    keys = t.keys()
+    folder = None
+    if t["path"] is not None:
+        try:
+            folder = rel_to_root(FILES_DIR.joinpath(*split_rel(t["path"])), get_root())
+        except HttpError:
+            folder = None
+    return {
+        "id": t["id"], "token": t["token"], "dl_token": t["dl_token"], "label": t["label"],
+        "max_bytes": t["max_bytes"], "days": t["days"], "created": t["created"], "expires": t["expires"],
+        "state": t["state"], "files": t["files"], "bytes": t["bytes"], "done_at": t["done_at"],
+        "delete_at": t["delete_at"], "downloads": t["downloads"], "folder": folder,
+        "owner": t["owner"] if "owner" in keys else None,
+    }
+
+
+def rel_to_root(path: Path, root: Path):
+    """Путь относительно корня пользователя или None, если он вне его папки."""
+    return str(path.relative_to(root)) if inside(path, root) else None
+
+
+def clean_label(label) -> str:
+    label = "".join(c for c in str(label or "") if not storage.bad_chars(c)).strip()
+    return " ".join(label.split())[:60]
+
+
+def guest_file_name(name: str) -> str:
+    """Имя файла от гостя: без пути, невидимых символов и точки в начале (иначе файл станет скрытым)."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join("_" if storage.bad_chars(c) else c for c in name).strip()
+    if name.startswith("."):
+        name = "_" + name
+    while len(name.encode()) > 200:
+        name = name[:-1]
+    return clean_name(name or "file")
+
+
+def transfer_dir(t):
+    """Папка с файлами передачи или None, если её уже нет."""
+    if not t["path"]:
+        return None
+    try:
+        p = FILES_DIR.joinpath(*split_rel(t["path"]))
+    except HttpError:
+        return None
+    if p == FILES_DIR or p.is_symlink() or not p.is_dir() or not inside(p.resolve(), FILES_DIR):
+        return None
+    return p
+
+
+def cancel_transfer_uploads(tid: int) -> None:
+    with uploads.lock:
+        items = [uploads.items.pop(k) for k, it in list(uploads.items.items()) if it.get("tid") == tid]
+    for it in items:
+        it["part"].unlink(missing_ok=True)
+
+
+def remove_transfer(con, t) -> None:
+    """Удалить передачу целиком: незаконченные загрузки, папку с файлами и запись."""
+    cancel_transfer_uploads(t["id"])
+    folder = transfer_dir(t)
+    if folder is not None:
+        shutil.rmtree(folder, ignore_errors=True)
+        core.share_paths_removed(con, t["path"])
+    core.delete_transfer(con, t["id"])
+
+
+@app.get("/api/transfers")
+@need("a")
+def api_transfer_list():
+    return jsonify(transfers=[transfer_json(t) for t in core.list_transfers(db())])
+
+
+@app.post("/api/transfers")
+@need("a")
+def api_transfer_create():
+    p = json_body()
+    max_gb, days = p.get("max_gb"), p.get("days")
+    if max_gb is not None and max_gb not in TRANSFER_SIZES_GB:
+        raise HttpError(400, "Invalid size limit")
+    if days not in core.TRANSFER_DAYS:
+        raise HttpError(400, "Invalid expiry")
+    base = "Передачи" if req_lang() == "ru" else "Transfers"
+    t = core.create_transfer(db(), g.user["id"], clean_label(p.get("label")),
+                             max_gb * 1024**3 if max_gb else None, days, base)
+    log.info("transfer create by=%s id=%s limit=%s days=%s", g.user["name"], t["id"], max_gb, days)
+    return jsonify(transfer=transfer_json(t))
+
+
+@app.delete("/api/transfers/<int:tid>")
+@need("a")
+def api_transfer_delete(tid):
+    t = core.get_transfer_by_id(db(), tid)
+    if t is None:
+        raise HttpError(404, "Transfer not found")
+    with transfer_lock:
+        remove_transfer(db(), t)
+    log.info("transfer delete by=%s id=%s", g.user["name"], tid)
+    return jsonify(ok=True)
+
+
+# --- страница отправки (без входа) ---
+
+def guest_transfer(token: str):
+    """Передача по токену из ссылки. Неизвестный токен засчитывается как попытка перебора."""
+    ip = client_ip()
+    if bad_links.blocked(ip):
+        raise HttpError(429, "Too many attempts, try again later")
+    t = core.get_transfer(db(), token) if re.fullmatch(r"[\w-]{8,64}", token) else None
+    if t is None:
+        bad_links.begin(ip)
+        raise HttpError(404, "Link is no longer valid")
+    return t
+
+
+def is_sender(t) -> bool:
+    secret = request.headers.get("X-Sender", "")
+    if not t["sender"] or not 16 <= len(secret) <= 128:
+        return False
+    return hmac.compare_digest(t["sender"], hashlib.sha256(secret.encode()).hexdigest())
+
+
+def need_sender(t) -> None:
+    if t["state"] != "sending" or not is_sender(t):
+        drain_body()
+        raise HttpError(409, "The transfer was started in another window")
+
+
+def transfer_url(kind: str, token: str) -> str:
+    return f"{request.host_url.rstrip('/')}/{kind}/{token}"
+
+
+@app.get("/u/<token>")
+def transfer_page(token):
+    try:
+        t = guest_transfer(token)
+    except HttpError as e:
+        return gone_page(429 if e.status == 429 else 404)
+    if t["state"] != "done" and t["expires"] < time.time():
+        return gone_page()
+    return send_from_directory(app.static_folder, "send.html", max_age=0)
+
+
+@app.get("/api/u/<token>")
+def api_transfer_info(token):
+    t = guest_transfer(token)
+    now = time.time()
+    mine = is_sender(t)
+    data = {"label": t["label"], "host": HOST, "max_bytes": t["max_bytes"], "days": t["days"],
+            "expires": t["expires"], "chunk": CHUNK_MAX, "max_files": TRANSFER_MAX_FILES, "state": t["state"]}
+    if t["state"] == "done":
+        if not mine or not t["dl_token"]:
+            raise HttpError(410, "Files have already been sent with this link")
+        data.update(url=transfer_url("t", t["dl_token"]), files=t["files"], bytes=t["bytes"], delete_at=t["delete_at"])
+    elif t["expires"] < now:
+        raise HttpError(410, "Link is no longer valid")
+    elif t["state"] == "sending" and not mine and now - (t["active"] or 0) < TRANSFER_STALE:
+        data["state"] = "busy"
+    return jsonify(data)
+
+
+@app.post("/api/u/<token>/start")
+def api_transfer_start(token):
+    t = guest_transfer(token)
+    secret = request.headers.get("X-Sender", "")
+    if not 16 <= len(secret) <= 128:
+        raise HttpError(400, "Bad request")
+    if not WRITABLE:
+        raise HttpError(503, "The storage is read-only")
+    p = json_body()
+    files = p.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= TRANSFER_MAX_FILES:
+        raise HttpError(400, M("Choose from 1 to {0} files", TRANSFER_MAX_FILES))
+    names, total = [], 0
+    for f in files:
+        if not isinstance(f, dict):
+            raise HttpError(400, "Bad request")
+        name, size = str(f.get("name", "")), f.get("size")
+        if not isinstance(size, int) or size < 0:
+            raise HttpError(400, "Invalid file size")
+        names.append((guest_file_name(name), size, f.get("mtime")))
+        total += size
+    if t["max_bytes"] and total > t["max_bytes"]:
+        raise HttpError(413, M("Too much: {0} selected, the limit is {1}", Size(total), Size(t["max_bytes"])))
+    if MAX_UPLOAD and any(size > MAX_UPLOAD for _n, size, _m in names):
+        raise HttpError(413, M("The file is too large (limit {0})", Size(MAX_UPLOAD)))
+    with transfer_lock:
+        t = core.get_transfer(db(), token)
+        now = int(time.time())
+        if t is None or t["state"] == "done" or t["expires"] < now:
+            raise HttpError(410, "Link is no longer valid")
+        if t["state"] == "sending":
+            if not is_sender(t) and now - (t["active"] or 0) < TRANSFER_STALE:
+                raise HttpError(409, "Files are already being sent with this link from another window")
+            # тот же браузер начал заново (или прежний отправитель пропал) — убираем недокачанное
+            cancel_transfer_uploads(t["id"])
+            old = transfer_dir(t)
+            if old is not None:
+                shutil.rmtree(old, ignore_errors=True)
+        owner = core.get_user_by_id(db(), t["uid"])
+        if owner is None or not has(owner, "a"):
+            raise HttpError(410, "Link is no longer valid")
+        uploads.cleanup()
+        free = shutil.disk_usage(FILES_DIR).free
+        if total > free - uploads.reserved() - MIN_FREE:
+            raise HttpError(507, M("Not enough free space on the server ({0} available)", Size(max(0, free - MIN_FREE))))
+        root = user_root(owner)
+        base = make_dirs(root, [t["base"]], root)
+        title = " ".join(x for x in (time.strftime("%Y-%m-%d"), t["label"].replace("/", "-").lstrip(".")) if x)
+        folder = free_name(base, clean_name(title))
+        folder.mkdir(mode=0o755)
+        STAGING.mkdir(exist_ok=True)
+        items = []
+        for name, size, mtime in names:
+            uid = secrets.token_urlsafe(18)
+            part = STAGING / f"{uid}.part"
+            part.touch()
+            items.append({
+                "id": uid, "uid": None, "tid": t["id"], "dir": folder, "parts": [name], "size": size, "offset": 0,
+                "mtime": int(mtime) if isinstance(mtime, (int, float)) and 0 < mtime < 2**33 else None,
+                "overwrite": False, "part": part, "t": time.time(), "lock": threading.Lock(),
+            })
+        with uploads.lock:
+            for it in items:
+                uploads.items[it["id"]] = it
+        db().execute("UPDATE transfers SET state = 'sending', sender = ?, active = ?, path = ?, files = 0, bytes = 0 "
+                     "WHERE id = ?", (hashlib.sha256(secret.encode()).hexdigest(), now, storage_rel(folder), t["id"]))
+    log.info("transfer start id=%s ip=%s files=%d size=%d", t["id"], client_ip(), len(names), total)
+    return jsonify(uploads=[{"id": it["id"], "name": it["parts"][0]} for it in items], chunk=CHUNK_MAX)
+
+
+def transfer_upload(t, uid: str) -> dict:
+    it = uploads.items.get(uid)
+    if it is None or it.get("tid") != t["id"]:
+        drain_body()
+        raise HttpError(404, "Upload not found (it may have expired)")
+    return it
+
+
+@app.put("/api/u/<token>/up/<uid>")
+def api_transfer_chunk(token, uid):
+    t = guest_transfer(token)
+    need_sender(t)
+    offset = write_chunk(transfer_upload(t, uid))
+    db().execute("UPDATE transfers SET active = ? WHERE id = ?", (int(time.time()), t["id"]))
+    return jsonify(offset=offset)
+
+
+@app.post("/api/u/<token>/up/<uid>/done")
+def api_transfer_file_done(token, uid):
+    t = guest_transfer(token)
+    need_sender(t)
+    it = transfer_upload(t, uid)
+    dest, renamed, _ = place_upload(it, FILES_DIR)
+    db().execute("UPDATE transfers SET active = ?, files = files + 1, bytes = bytes + ? WHERE id = ?",
+                 (int(time.time()), it["size"], t["id"]))
+    return jsonify(name=dest.name, renamed=renamed)
+
+
+@app.post("/api/u/<token>/finish")
+def api_transfer_finish(token):
+    t = guest_transfer(token)
+    need_sender(t)
+    with transfer_lock:
+        t = core.get_transfer_by_id(db(), t["id"])
+        if t is None or t["state"] != "sending":
+            raise HttpError(409, "The transfer was started in another window")
+        if any(it.get("tid") == t["id"] for it in list(uploads.items.values())):
+            raise HttpError(409, "Not all files have been uploaded yet")
+        folder = transfer_dir(t)
+        if folder is None or t["files"] == 0:
+            raise HttpError(400, "No files were sent")
+        now = int(time.time())
+        dl = secrets.token_urlsafe(12)
+        db().execute("UPDATE transfers SET state = 'done', dl_token = ?, done_at = ?, delete_at = ?, notified = 0 "
+                     "WHERE id = ?", (dl, now, now + t["days"] * 86400, t["id"]))
+    log.info("transfer done id=%s ip=%s files=%d size=%d", t["id"], client_ip(), t["files"], t["bytes"])
+    return jsonify(url=transfer_url("t", dl), delete_at=now + t["days"] * 86400)
+
+
+# --- ссылка на скачивание (без входа) ---
+
+def transfer_by_dl(dl_token: str):
+    """Готовая передача по ссылке на скачивание и её папка, иначе None."""
+    ip = client_ip()
+    if bad_links.blocked(ip):
+        return None, None
+    t = core.get_transfer_by_dl(db(), dl_token) if re.fullmatch(r"[\w-]{8,64}", dl_token) else None
+    if t is None:
+        bad_links.begin(ip)
+        return None, None
+    if t["state"] != "done" or (t["delete_at"] or 0) < time.time():
+        return None, None
+    folder = transfer_dir(t)
+    return (t, folder) if folder is not None else (None, None)
+
+
+def transfer_title(t, lang: str) -> str:
+    return t["label"] or tr("Files", lang)
+
+
+@app.get("/t/<dl_token>")
+def transfer_download_page(dl_token):
+    t, folder = transfer_by_dl(dl_token)
+    if t is None:
+        return gone_page(404)
+    lang = req_lang()
+    items = [(info, path) for info, path, link in scan_dir(folder, folder) if not link]
+    files = [(info, path) for info, path in items if info["type"] == "file"]
+    total = sum(info["size"] for info, _p in files)
+    title = transfer_title(t, lang)
+    until = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t["delete_at"]))
+    summary = tr(M("{0} · {1} · available until {2}", tr(M("files: {0}", len(files)), lang), Size(total), until), lang)
+    if BOT_UA.search(request.headers.get("User-Agent", "")):
+        meta = (f'<meta property="og:title" content="{html.escape(title)}">'
+                f'<meta property="og:description" content="{html.escape(summary)}">'
+                f'<meta property="og:site_name" content="{html.escape(HOST)}">')
+        return share_page(200, title, f"<p><b>{html.escape(title)}</b></p><p class=\"dim\">{html.escape(summary)}</p>", meta)
+    rows = []
+    for info, _p in items:
+        is_dir = info["type"] == "dir"
+        size = tr(M("folder · in the .zip"), lang) if is_dir else tr(Size(info["size"]), lang)
+        link = "" if is_dir else (f'<a class="dl" href="/t/{dl_token}/f/{quote(info["name"])}">'
+                                  f'{html.escape(tr("Download", lang))}</a>')
+        rows.append(f'<li><span class="nm">{html.escape(info["name"])}</span>'
+                    f'<span class="sz dim">{html.escape(size)}</span>{link}</li>')
+    body = (f'<p class="cmd"><span class="p">$</span> ls ~/{html.escape(HOST)}/transfer</p>'
+            f'<h1>{html.escape(title)}</h1><p class="dim">{html.escape(summary)}</p>'
+            f'<ul class="files">{"".join(rows)}</ul>'
+            f'<p><a class="btn" href="/t/{dl_token}/zip">{html.escape(tr("Download all (.zip)", lang))}</a></p>')
+    return share_page(200, title, body)
+
+
+def count_transfer_download(t) -> None:
+    if request.method == "GET" and not range_continues():
+        db().execute("UPDATE transfers SET downloads = downloads + 1 WHERE id = ?", (t["id"],))
+
+
+@app.get("/t/<dl_token>/f/<path:name>")
+def transfer_download_file(dl_token, name):
+    t, folder = transfer_by_dl(dl_token)
+    if t is None:
+        return gone_page(404)
+    target = storage.resolve(folder, name)
+    if not target.is_file():
+        return gone_page(404)
+    count_transfer_download(t)
+    if not range_continues():
+        log.info("transfer download id=%s file=%s ip=%s", t["id"], target.name, client_ip())
+    return file_response(target, target.name)
+
+
+@app.get("/t/<dl_token>/zip")
+def transfer_download_zip(dl_token):
+    t, folder = transfer_by_dl(dl_token)
+    if t is None:
+        return gone_page(404)
+    count_transfer_download(t)
+    name = transfer_title(t, req_lang())
+    log.info("transfer download id=%s zip ip=%s", t["id"], client_ip())
+    return zip_response(zip_entries(folder, name, folder), f"{name}.zip")
+
+
+# --- уборка: истёкшие передачи удаляются вместе с файлами ---
+
+def cleanup_transfers() -> None:
+    now = int(time.time())
+    with closing(core.open_db(DB_PATH)) as con, transfer_lock:
+        for t in con.execute("SELECT * FROM transfers").fetchall():
+            expired = (
+                (t["state"] == "done" and (t["delete_at"] or 0) <= now)
+                or (t["state"] == "open" and t["expires"] <= now)
+                or (t["state"] == "sending" and t["expires"] <= now and (t["active"] or 0) < now - 86400)
+            )
+            if expired:
+                remove_transfer(con, t)
+                log.info("transfer expired id=%s state=%s", t["id"], t["state"])
+
+
+def _janitor() -> None:
+    while True:
+        try:
+            cleanup_transfers()
+        except Exception:  # noqa: BLE001 — уборка не должна останавливаться
+            log.exception("transfers cleanup failed")
+        time.sleep(600)
+
+
+if WRITABLE:
+    threading.Thread(target=_janitor, name="transfers-cleanup", daemon=True).start()
 
 
 # ------------------------------------------------------------- Telegram --

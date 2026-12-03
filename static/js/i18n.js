@@ -9,7 +9,10 @@ const KEY = 'vault.lang';
 function stored() {
   try { return localStorage.getItem(KEY); } catch { return null; }
 }
-export const lang = stored() === 'ru' ? 'ru' : 'en';
+// Сайт — английский, пока не выбран русский. Страницы для гостей (data-lang-auto) — по языку браузера.
+const pref = stored();
+const auto = document.documentElement.hasAttribute('data-lang-auto') && /^ru\b/i.test(navigator.language || '');
+export const lang = pref === 'ru' || pref === 'en' ? pref : (auto ? 'ru' : 'en');
 document.documentElement.lang = lang;
 
 /** Сменить язык: запоминается в браузере, страница перезагружается (вход сохраняется). */

@@ -177,6 +177,28 @@ CREATE TABLE IF NOT EXISTS meta (             -- служебные значен
     key    TEXT PRIMARY KEY,
     value  TEXT
 );
+CREATE TABLE IF NOT EXISTS transfers (        -- «передачи»: гость загружает файлы по ссылке и получает ссылку на скачивание
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    token       TEXT    NOT NULL UNIQUE,      -- ссылка для отправки файлов /u/<token>
+    dl_token    TEXT    UNIQUE,               -- ссылка на скачивание /t/<dl_token> (появляется после отправки)
+    uid         INTEGER NOT NULL,             -- администратор, который создал передачу
+    label       TEXT    NOT NULL DEFAULT '',  -- подпись, например «от Анны»
+    max_bytes   INTEGER,                      -- NULL — без ограничения
+    days        INTEGER NOT NULL,             -- сколько дней живут ссылка и файлы
+    base        TEXT    NOT NULL,             -- папка для передач («Передачи» / «Transfers»)
+    created     INTEGER NOT NULL,
+    expires     INTEGER NOT NULL,             -- до какого времени можно отправить файлы
+    path        TEXT,                         -- папка с файлами относительно files/
+    state       TEXT    NOT NULL DEFAULT 'open',  -- open -> sending -> done
+    sender      TEXT,                         -- sha256 секрета браузера, который отправляет файлы
+    active      INTEGER,                      -- последняя активность отправителя
+    files       INTEGER NOT NULL DEFAULT 0,
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    done_at     INTEGER,
+    delete_at   INTEGER,                      -- когда удалить файлы и ссылку
+    downloads   INTEGER NOT NULL DEFAULT 0,
+    notified    INTEGER NOT NULL DEFAULT 0    -- бот уже сообщил администратору
+);
 """
 
 # колонки, добавленные в новых версиях: (таблица, колонка, тип)
@@ -184,6 +206,7 @@ MIGRATIONS = [
     ("users", "tg_id", "INTEGER"),     # id Telegram-аккаунта, привязанного к пользователю
     ("users", "tg_name", "TEXT"),      # @username для отображения
     ("users", "tg_dir", "TEXT"),       # куда бот складывает присланные файлы
+    ("users", "tg_lang", "TEXT"),      # язык Telegram (en/ru) — для уведомлений бота
 ]
 
 
@@ -321,6 +344,10 @@ def tg_set_dir(con, uid: int, rel: str) -> None:
     con.execute("UPDATE users SET tg_dir = ? WHERE id = ?", (rel, uid))
 
 
+def tg_set_lang(con, uid: int, lang: str) -> None:
+    con.execute("UPDATE users SET tg_lang = ? WHERE id = ? AND tg_lang IS NOT ?", (lang, uid, lang))
+
+
 def bot_username(con):
     return meta_get(con, "tg_bot") or os.environ.get("TG_BOT_USERNAME") or read_env().get("TG_BOT_USERNAME")
 
@@ -358,18 +385,63 @@ def delete_share(con, token: str) -> None:
     con.execute("DELETE FROM shares WHERE token = ?", (token,))
 
 
+def _under(p, top: str) -> bool:
+    return p is not None and (top == "" or p == top or p.startswith(top + "/"))
+
+
 def share_paths_moved(con, old: str, new: str) -> None:
-    """Файл/папку переименовали или переместили — ссылки едут следом."""
+    """Файл/папку переименовали или переместили — ссылки и передачи едут следом."""
     for row in con.execute("SELECT token, path FROM shares").fetchall():
         p = row["path"]
         if p == old or p.startswith(old + "/"):
             con.execute("UPDATE shares SET path = ? WHERE token = ?", (new + p[len(old):], row["token"]))
+    for row in con.execute("SELECT id, path FROM transfers WHERE path IS NOT NULL").fetchall():
+        if _under(row["path"], old):
+            con.execute("UPDATE transfers SET path = ? WHERE id = ?", (new + row["path"][len(old):], row["id"]))
 
 
 def share_paths_removed(con, path: str) -> None:
     for row in con.execute("SELECT token, path FROM shares").fetchall():
         if row["path"] == path or row["path"].startswith(path + "/"):
             delete_share(con, row["token"])
+    # папку передачи удалили вручную — ссылка на скачивание больше не работает
+    for row in con.execute("SELECT id, path FROM transfers WHERE path IS NOT NULL").fetchall():
+        if _under(row["path"], path):
+            con.execute("DELETE FROM transfers WHERE id = ?", (row["id"],))
+
+
+# --------------------------------------------------------------- передачи --
+
+TRANSFER_DAYS = (1, 7, 30)
+
+
+def create_transfer(con, uid: int, label: str, max_bytes, days: int, base: str):
+    now = int(time.time())
+    token = secrets.token_urlsafe(12)
+    con.execute("INSERT INTO transfers (token, uid, label, max_bytes, days, base, created, expires) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (token, uid, label, max_bytes, days, base, now, now + days * 86400))
+    return get_transfer(con, token)
+
+
+def get_transfer(con, token: str):
+    return con.execute("SELECT * FROM transfers WHERE token = ?", (token,)).fetchone()
+
+
+def get_transfer_by_id(con, tid: int):
+    return con.execute("SELECT * FROM transfers WHERE id = ?", (tid,)).fetchone()
+
+
+def get_transfer_by_dl(con, dl_token: str):
+    return con.execute("SELECT * FROM transfers WHERE dl_token = ?", (dl_token,)).fetchone()
+
+
+def list_transfers(con):
+    return con.execute("SELECT t.*, u.name AS owner FROM transfers t LEFT JOIN users u ON u.id = t.uid "
+                       "ORDER BY t.created DESC").fetchall()
+
+
+def delete_transfer(con, tid: int) -> None:
+    con.execute("DELETE FROM transfers WHERE id = ?", (tid,))
 
 
 # ------------------------------------------------------------------ .env --

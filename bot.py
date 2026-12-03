@@ -30,6 +30,7 @@ import vaultctl as core
 core.load_env_into_os()
 
 import storage  # noqa: E402 — после загрузки .env
+from i18n import M, Size, norm_lang, plural, tr  # noqa: E402
 from storage import FILES_DIR, STAGING, HttpError  # noqa: E402
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update  # noqa: E402
 from telegram.constants import ChatAction, ChatType, ParseMode  # noqa: E402
@@ -206,6 +207,9 @@ def linked(handler):
             return
         with db() as con:
             user = core.tg_user(con, update.effective_user.id)
+            lang = norm_lang(update.effective_user.language_code)
+            if user is not None and user["tg_lang"] != lang:
+                core.tg_set_lang(con, user["id"], lang)
         if user is None:
             if update.callback_query:
                 await update.callback_query.answer("Аккаунт не привязан — см. /start", show_alert=True)
@@ -653,6 +657,9 @@ async def on_callback(update, ctx, user, root):
         return
     kind, _, rest = data.partition(":")
     key, _, arg = rest.partition(":")
+    if kind == "tr":
+        await open_transfer(update, ctx, user, root, key)
+        return
     rel = deref(ctx, key)
     if rel is None:
         await q.answer("Меню устарело — откройте /files заново", show_alert=True)
@@ -700,6 +707,56 @@ async def on_callback(update, ctx, user, root):
         await q.answer(f"⚠️ {e}", show_alert=True)
 
 
+# ------------------------------------------------------------ передачи --
+# Сайт помечает готовые передачи (notified = 0), бот сообщает о них администратору.
+
+async def open_transfer(update, ctx, user, root, key: str):
+    q = update.callback_query
+    with db() as con:
+        t = core.get_transfer_by_id(con, int(key)) if key.isdigit() else None
+    folder = FILES_DIR.joinpath(*t["path"].split("/")) if t and t["path"] else None
+    if t is None or folder is None or not can(user, "a") or not storage.inside(folder, root) or not folder.is_dir():
+        await q.answer(tr("The transfer has already been deleted", norm_lang(update.effective_user.language_code)), show_alert=True)
+        return
+    await q.answer()
+    await show_folder(update, ctx, user, root, storage.rel_to(folder, root), 0, edit=False)
+
+
+async def notify_transfers(bot) -> None:
+    with db() as con:
+        rows = con.execute("SELECT t.*, u.tg_id, u.tg_lang FROM transfers t JOIN users u ON u.id = t.uid "
+                           "WHERE t.state = 'done' AND t.notified = 0").fetchall()
+        for r in rows:
+            con.execute("UPDATE transfers SET notified = 1 WHERE id = ?", (r["id"],))
+    for r in rows:
+        if not r["tg_id"]:
+            continue
+        lang = r["tg_lang"] or "en"
+        got = (plural(r["files"], "file", lang), Size(r["bytes"]))
+        text = tr(M("📨 Transfer <b>{0}</b>: received {1}, {2}.", esc(r["label"]), *got) if r["label"]
+                  else M("📨 Transfer #{0}: received {1}, {2}.", r["id"], *got), lang)
+        rows_kb = [[Btn(tr("📂 Open folder", lang), callback_data=f"tr:{r['id']}")]]
+        if PUBLIC_URL and r["dl_token"]:
+            url = f"{PUBLIC_URL}/t/{r['dl_token']}"
+            text += "\n" + tr(M("Download link: {0}", esc(url)), lang)
+            rows_kb.append([Btn(tr("🔗 Download page", lang), url=url)])
+        try:
+            await bot.send_message(r["tg_id"], text, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                                   reply_markup=InlineKeyboardMarkup(rows_kb))
+            log.info("transfer notify id=%s tg_id=%s", r["id"], r["tg_id"])
+        except TelegramError as e:
+            log.warning("transfer notify id=%s failed: %s", r["id"], e)
+
+
+async def notify_loop(app) -> None:
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await notify_transfers(app.bot)
+        except Exception:  # noqa: BLE001 — уведомления не должны останавливать бота
+            log.exception("transfer notifications failed")
+
+
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("error while handling an update: %s", ctx.error, exc_info=ctx.error)
     if isinstance(update, Update) and update.effective_message:
@@ -723,6 +780,7 @@ async def post_init(app):
         BotCommand("help", "Как пользоваться"),
         BotCommand("unlink", "Отвязать Telegram"),
     ])
+    app.create_task(notify_loop(app), name="transfer-notifications")
     log.info("bot @%s started (%s mode, receive up to %s, send up to %s)", me.username,
              "local Bot API server" if LOCAL else "api.telegram.org", limit_text(RECEIVE_LIMIT), limit_text(SEND_LIMIT))
 

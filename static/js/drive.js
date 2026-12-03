@@ -943,16 +943,20 @@ function openPreview(entry) {
 async function renderLinks() {
   refs.bar.className = 'bar';
   fill(refs.bar, h('div', { class: 'bar-title' }, icon('link'), h('span', { text: t('Shared links') })),
-    h('div', { class: 'bar-actions' }, iconBtn('refresh', t('Refresh'), () => safe(renderLinks)())));
+    h('div', { class: 'bar-actions' },
+      isAdmin() ? h('button', { class: 'btn', type: 'button', onclick: safe(newTransferDialog) }, icon('send'), h('span', { class: 'btn-label', text: t('New transfer') })) : null,
+      iconBtn('refresh', t('Refresh'), () => safe(renderLinks)())));
   refs.content.dataset.view = 'links';
   fill(refs.content, loading());
   document.title = t('Shared links — {0}', D.host);
-  const r = await api('/api/shares');
+  const [r, tr] = await Promise.all([api('/api/shares'), isAdmin() ? api('/api/transfers') : null]);
   if (!r.ok) { fill(refs.content, empty('link', t('Cannot load links'), errText(r))); return; }
+  const transfers = tr ? transfersSection(tr) : null;
   const shares = r.data.shares;
   const intro = h('p', { class: 'page-intro muted', text: t('Anyone with one of these links can download the file without logging in. Disable a link to revoke access.') });
+  const linksTitle = transfers ? h('h2', { class: 'section-title', text: t('Download links') }) : null;
   if (!shares.length) {
-    fill(refs.content, intro, empty('link', t('No shared links yet'), t('Select a file, then choose “Share link”.')));
+    fill(refs.content, transfers, linksTitle, intro, empty('link', t('No shared links yet'), t('Select a file, then choose “Share link”.')));
     return;
   }
   const head = h('div', { class: 'tbl-row tbl-head' }, h('span', { text: t('File') }), h('span', { text: t('Link') }), h('span', { text: t('Downloads') }),
@@ -981,7 +985,106 @@ async function renderLinks() {
           renderLinks();
         }), 'danger')));
   });
-  fill(refs.content, intro, h('div', { class: `tbl links${isAdmin() ? '' : ' no-owner'}` }, head, rows));
+  fill(refs.content, transfers, linksTitle, intro, h('div', { class: `tbl links${isAdmin() ? '' : ' no-owner'}` }, head, rows));
+}
+
+// ========================================================== transfers
+// «Передача»: человек без аккаунта отправляет файлы по ссылке /u/… и получает ссылку на скачивание /t/….
+const TRANSFER_SIZES = [['1', t('{0} GB', 1)], ['5', t('{0} GB', 5)], ['20', t('{0} GB', 20)], ['', t('No limit')]];
+const TRANSFER_DAYS = [['1', t('1 day')], ['7', t('7 days')], ['30', t('30 days')]];
+
+function transfersSection(r) {
+  const intro = h('p', { class: 'page-intro muted', text: t('A transfer link lets someone without an account send you files once. They get a download link to pass on; after the chosen number of days the link stops working and the files are deleted.') });
+  const title = h('h2', { class: 'section-title', text: t('Transfers') });
+  if (!r.ok) return [title, h('p', { class: 'page-intro field-err', text: errText(r) })];
+  const list = r.data.transfers;
+  if (!list.length) {
+    return [title, intro, h('div', { class: 'section-empty' },
+      h('button', { class: 'btn primary', type: 'button', onclick: safe(newTransferDialog) }, icon('send'), t('New transfer')))];
+  }
+  const head = h('div', { class: 'tbl-row tbl-head' }, h('span', { text: t('Transfer') }), h('span', { text: t('Status') }),
+    h('span', { text: t('Downloads') }), h('span', { text: t('Deleted') }), h('span'));
+  const rows = list.map((x) => {
+    const done = x.state === 'done';
+    const url = done ? `${location.origin}/t/${x.dl_token}` : `${location.origin}/u/${x.token}`;
+    const name = x.label || t('Transfer #{0}', x.id);
+    const folder = x.folder != null ? x.folder.split('/').filter(Boolean) : null;
+    const status = done ? t('Received {0} · {1}', tp(x.files, 'file'), humanSize(x.bytes))
+      : x.state === 'sending' ? t('Files are being sent…')
+        : t('Waiting for files') + (x.max_bytes ? ' · ' + t('up to {0}', humanSize(x.max_bytes)) : '');
+    const when = done ? x.delete_at : x.expires;
+    return h('div', { class: 'tbl-row' },
+      h('span', { class: 'cell-file' }, icon(done ? 'folder' : 'send', done ? 'k-folder' : ''),
+        h('span', { class: 'nm-wrap' }, h('span', { class: 'nm', text: name }),
+          folder && done ? h('a', { class: 'in-path', href: folderHash(folder), text: pathLabel(folder) })
+            : h('span', { class: 'in-path mono', text: done ? `/t/${x.dl_token}` : `/u/${x.token}` }))),
+      h('span', { class: done ? 'c-ok' : 'muted', text: status }),
+      h('span', { text: done ? String(x.downloads) : '—' }),
+      h('span', { text: fmtIn(when), title: fmtDateTime(when) }),
+      h('span', { class: 'row-actions' },
+        iconBtn('copy', done ? t('Copy download link') : t('Copy link for sending'), async () => toast(await copyText(url) ? t('Link copied') : t('Copy failed'))),
+        iconBtn('trash', t('Delete transfer'), safe(async () => {
+          const ok = await confirmDialog({
+            title: t('Delete transfer “{0}”?', name),
+            text: done ? t('The download link stops working and the received files are deleted.') : t('The link for sending stops working.'),
+            ok: t('Delete'), danger: true,
+          });
+          if (!ok) return;
+          const rr = await api(`/api/transfers/${x.id}`, { method: 'DELETE' });
+          if (!rr.ok) { toast(errText(rr), 'err'); return; }
+          toast(t('Transfer deleted'));
+          renderLinks();
+        }), 'danger')));
+  });
+  return [title, intro, h('div', { class: 'tbl transfers' }, head, rows)];
+}
+
+async function newTransferDialog() {
+  const label = h('input', { class: 'field', maxlength: 60, placeholder: t('e.g. from Anna'), autocomplete: 'off' });
+  const sizeSel = selectField(TRANSFER_SIZES, store.get('trSize', '1'));
+  const daysSel = selectField(TRANSFER_DAYS, store.get('trDays', '7'));
+  const result = h('div', { class: 'share-new' });
+  let created = false;
+  let busy = false;
+  const d = dialog({
+    title: t('New transfer'),
+    wide: true,
+    body: [
+      h('p', { class: 'muted', text: t('The person opens the link, sends files once (no account needed) and gets a download link to pass on.') }),
+      h('label', { class: 'lbl' }, h('span', { text: t('Label (optional)') }), label),
+      h('div', { class: 'form-grid' },
+        h('label', { class: 'lbl' }, h('span', { text: t('Size limit') }), sizeSel),
+        h('label', { class: 'lbl' }, h('span', { text: t('Files are kept for') }), daysSel)),
+      result,
+    ],
+    actions: [{ label: t('Cancel'), value: null }, {
+      label: t('Create link'), primary: true, submit: true,
+      run: async (close) => {
+        if (created) { close(true); return; }
+        if (busy) return;
+        busy = true;
+        store.set('trSize', sizeSel.value);
+        store.set('trDays', daysSel.value);
+        const r = await api('/api/transfers', {
+          method: 'POST',
+          body: { label: label.value, max_gb: sizeSel.value ? +sizeSel.value : null, days: +daysSel.value },
+        });
+        busy = false;
+        if (!r.ok) { toast(errText(r), 'err'); return; }
+        created = true;
+        const url = `${location.origin}/u/${r.data.transfer.token}`;
+        [label, sizeSel, daysSel].forEach((el) => { el.disabled = true; });
+        fill(result, h('div', { class: 'sub-title ok', text: t('Link for sending — give it to the person:') }), linkBox(url),
+          h('p', { class: 'muted small', text: t('Works once, until {0}.', fmtDateTime(r.data.transfer.expires)) }));
+        const btns = d.form.querySelectorAll('.modal-actions .btn');
+        btns[0].hidden = true;
+        btns[1].textContent = t('Done');
+        toast(await copyText(url) ? t('Link created and copied') : t('Link created'));
+        if (refs.content.dataset.view === 'links') renderLinks();
+      },
+    }],
+  });
+  label.focus();
 }
 
 // =========================================================== users page
