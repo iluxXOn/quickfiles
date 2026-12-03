@@ -25,7 +25,7 @@ async function backToLogin(message) {
   enter(r.data);
 }
 
-onAuthLost(() => backToLogin('Session expired or was ended. Please log in again.'));
+onAuthLost(() => backToLogin('Сессия истекла или была завершена. Войдите снова.'));
 
 (async () => {
   applyTheme(getTheme());

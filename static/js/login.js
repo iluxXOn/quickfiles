@@ -23,7 +23,7 @@ function focusInput() { if (S.active && !lineEl.hidden) input.focus({ preventScr
 function setSecret(on) {
   input.type = on ? 'password' : 'text';
   input.classList.toggle('secret', on);
-  input.setAttribute('aria-label', on ? 'Password' : 'Login');
+  input.setAttribute('aria-label', on ? 'Пароль' : 'Логин');
   fakeCursor.hidden = !on;
 }
 function ask(label, secret = false) {
@@ -91,25 +91,25 @@ export async function boot() {
   const secure = location.protocol === 'https:';
   const ok = () => [sp('[  '), sp('OK', 'c-ok'), sp('  ] ')];
   const steps = [
-    [...ok(), 'Reached target ', sp('Network', 'c-bold'), '.'],
+    [...ok(), 'Подключение к ', sp('сети', 'c-bold'), ' установлено.'],
     secure
-      ? [...ok(), 'Established ', sp('TLS', 'c-bold'), ` connection to ${location.host}.`]
-      : [sp('[ '), sp('WARN', 'c-warn'), sp(' ] '), 'Connection is ', sp('not encrypted', 'c-warn'), ' (plain HTTP).'],
-    [...ok(), 'Mounted ', sp('file storage', 'c-bold'), '.'],
-    [...ok(), 'Started ', sp('vault file manager', 'c-bold'), '.'],
+      ? [...ok(), 'Защищённое соединение ', sp('TLS', 'c-bold'), ` с ${location.host}.`]
+      : [sp('[ '), sp('WARN', 'c-warn'), sp(' ] '), 'Соединение ', sp('не зашифровано', 'c-warn'), ' (обычный HTTP).'],
+    [...ok(), 'Подключено ', sp('файловое хранилище', 'c-bold'), '.'],
+    [...ok(), 'Запущен ', sp('файловый менеджер', 'c-bold'), '.'],
   ];
   for (const s of steps) { println(...s); await pause(110); }
   const me = await meP;
   await pause(160);
   blank();
   if (!me || !me.ok) {
-    println(sp('[FAILED] Cannot reach the vault server. Reload the page to retry.', 'c-err'));
+    println(sp('[FAILED] Сервер хранилища не отвечает. Обновите страницу, чтобы попробовать снова.', 'c-err'));
     return null;
   }
   if (!me.data.authed) {
     println(sp('vaultOS 2.0 ', 'c-bold'), sp(`${me.data.host} tty1`, 'c-dim'));
     blank();
-    println(sp('Authorized access only.', 'c-dim'));
+    println(sp('Вход только для своих.', 'c-dim'));
     blank();
   }
   S.fast = false;
@@ -119,35 +119,35 @@ export async function boot() {
 /** login: / Password: до успешного входа. */
 export async function loginLoop(host) {
   show();
-  document.title = `${host} login`;
+  document.title = `${host} — вход`;
   for (;;) {
-    const name = await ask(`${host} login: `);
+    const name = await ask(`${host} логин: `);
     if (name === null || !name.trim()) continue;
-    const pw = await ask('Password: ', true);
+    const pw = await ask('Пароль: ', true);
     if (pw === null) continue;
     const t0 = performance.now();
     let r = null;
     try {
       r = pw ? await api('/api/login', { method: 'POST', body: { username: name.trim(), password: pw } }) : { status: 401, data: {} };
     } catch (e) {
-      println(sp(`login: ${e.message}`, 'c-err'));
+      println(sp(`Вход: ${e.message}`, 'c-err'));
     }
     if (r && r.ok) return;
     if (r && r.status === 401) {
       await sleep(Math.max(0, 900 - (performance.now() - t0)));
       blank();
-      println('Login incorrect');
+      println('Неверный логин или пароль');
       const left = r.data.attempts_left;
       if (left != null && left <= 2) {
-        println(sp(left === 0 ? 'No attempts left — login from your address is locked for a while.'
-          : `${plural(left, 'attempt')} left before a temporary lock.`, 'c-dim'));
+        println(sp(left === 0 ? 'Попыток не осталось — вход с вашего адреса временно заблокирован.'
+          : `До временной блокировки: ${plural(left, 'попытка', 'попытки', 'попыток')}.`, 'c-dim'));
       }
     } else if (r && r.status === 429) {
       blank();
       const sec = r.data.retry_after || 60;
-      println(sp(`Too many failed login attempts. Try again in ${sec < 60 ? sec + ' s' : Math.ceil(sec / 60) + ' min'}.`, 'c-err'));
+      println(sp(`Слишком много неудачных попыток. Попробуйте через ${sec < 60 ? sec + ' с' : Math.ceil(sec / 60) + ' мин'}.`, 'c-err'));
     } else if (r) {
-      println(sp(`login: server error ${r.status}`, 'c-err'));
+      println(sp(`Вход: ошибка сервера (${r.status})`, 'c-err'));
     }
   }
 }
@@ -156,8 +156,8 @@ export async function loginLoop(host) {
 export async function welcome(me) {
   blank();
   const last = Array.isArray(me.prev_login) && me.prev_login[0]
-    ? `Last login: ${new Date(me.prev_login[0] * 1000).toLocaleString()}${me.prev_login[1] ? ' from ' + me.prev_login[1] : ''}`
-    : 'First login — welcome!';
+    ? `Последний вход: ${new Date(me.prev_login[0] * 1000).toLocaleString('ru-RU')}${me.prev_login[1] ? ' с адреса ' + me.prev_login[1] : ''}`
+    : 'Первый вход — добро пожаловать!';
   println(sp(last, 'c-dim'));
   println(sp(`${me.user}@${me.host}`, 'p-user'), ':', sp('~', 'p-path'), '$ ', sp('startx', ''));
   scrollDown();

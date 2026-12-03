@@ -100,13 +100,13 @@ def parse_perms(text: str) -> str:
             if ch in PERMS:
                 found.add(ch)
             elif ch != "-":
-                raise ValueError(f"unknown permission '{ch}' (use r, w, d, s, a)")
+                raise ValueError(f"Неизвестное право «{ch}» (используйте r, w, d, s, a)")
     if "a" in found:
         found = set(PERMS)
     if not found & {"r", "w"}:
-        raise ValueError("a user needs at least r (download) or w (upload)")
+        raise ValueError("Нужно хотя бы одно право: «Скачивание» (r) или «Загрузка» (w)")
     if "s" in found and "r" not in found:
-        raise ValueError("s (share links) also needs r (download)")
+        raise ValueError("Для права «Ссылки» (s) нужно и право «Скачивание» (r)")
     return "".join(c for c in PERMS if c in found)
 
 
@@ -119,15 +119,15 @@ def fmt_perms(perms: str) -> str:
 def check_username(name: str) -> str:
     name = (name or "").strip().lower()
     if not USERNAME_RE.match(name):
-        raise ValueError("invalid user name: use a-z, 0-9, _ . - (up to 32 chars, starts with a letter)")
+        raise ValueError("Недопустимый логин: латинские буквы a-z, цифры и _ . - (до 32 символов, начинается с буквы)")
     return name
 
 
 def check_password(password: str) -> None:
     if len(password) < MIN_PASSWORD_LEN:
-        raise ValueError(f"password is too short (min {MIN_PASSWORD_LEN} characters)")
+        raise ValueError(f"Пароль слишком короткий (минимум {MIN_PASSWORD_LEN} символов)")
     if len(password) > 1024:
-        raise ValueError("password is too long")
+        raise ValueError("Пароль слишком длинный")
 
 
 def norm_home(home: str) -> str:
@@ -137,7 +137,7 @@ def norm_home(home: str) -> str:
         parts = parts[1:]
     for p in parts:
         if p == ".." or p.startswith(".") or "\x00" in p:
-            raise ValueError(f"invalid home folder: {home}")
+            raise ValueError(f"Недопустимая папка: {home}")
     return "/".join(parts)
 
 
@@ -200,7 +200,7 @@ def open_db(path=None, create: bool = False) -> sqlite3.Connection:
     path = Path(path or db_path())
     existed = path.exists()
     if not create and not existed:
-        raise FileNotFoundError(f"database not found: {path} (run: python3 vaultctl.py init)")
+        raise FileNotFoundError(f"база не найдена: {path} (запустите ./install.sh или python3 vaultctl.py init)")
     con = sqlite3.connect(str(path), timeout=15, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout = 15000")
@@ -237,18 +237,18 @@ def create_user(con, name: str, password: str, perms: str = "r", home: str = "")
         con.execute("INSERT INTO users (name, pw, perms, home, created) VALUES (?, ?, ?, ?, ?)",
                     (name, hash_password(password), perms, home, int(time.time())))
     except sqlite3.IntegrityError:
-        raise ValueError(f"user '{name}' already exists")
+        raise ValueError(f"Пользователь «{name}» уже существует")
     return get_user(con, name)
 
 
 def update_user(con, name: str, *, perms=None, home=None, password=None):
     user = get_user(con, check_username(name))
     if not user:
-        raise ValueError(f"user '{name}' does not exist")
+        raise ValueError(f"Пользователя «{name}» нет")
     if perms is not None:
         perms = parse_perms(perms)
         if "a" in user["perms"] and "a" not in perms and admin_count(con) <= 1:
-            raise ValueError("cannot take admin rights from the last admin")
+            raise ValueError("Нельзя забрать права у последнего администратора")
     if home is not None:
         home = norm_home(home)
     if password is not None:
@@ -265,9 +265,9 @@ def update_user(con, name: str, *, perms=None, home=None, password=None):
 def delete_user(con, name: str) -> None:
     user = get_user(con, check_username(name))
     if not user:
-        raise ValueError(f"user '{name}' does not exist")
+        raise ValueError(f"Пользователя «{name}» нет")
     if "a" in user["perms"] and admin_count(con) <= 1:
-        raise ValueError("cannot delete the last admin")
+        raise ValueError("Нельзя удалить последнего администратора")
     con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
     con.execute("DELETE FROM shares WHERE uid = ?", (user["id"],))  # его ссылки перестают работать
 
@@ -576,7 +576,7 @@ def cmd_useradd(a) -> None:
     except ValueError as e:
         die(str(e))
     if get_user(con, name):
-        die(f"user '{name}' already exists")
+        die(f"пользователь «{name}» уже существует")
     try:
         user = create_user(con, name, ask_new_password(name), perms, home)
     except ValueError as e:
@@ -588,7 +588,7 @@ def cmd_useradd(a) -> None:
 
 def cmd_usermod(a) -> None:
     if a.perms is None and a.home is None:
-        die("nothing to change: use -p PERMS and/or -d FOLDER")
+        die("нечего менять: укажите -p ПРАВА и/или -d ПАПКА")
     con = cli_db()
     try:
         user = update_user(con, a.name, perms=a.perms, home=a.home)
@@ -601,7 +601,7 @@ def cmd_usermod(a) -> None:
 def cmd_passwd(a) -> None:
     con = cli_db()
     if not get_user(con, a.name.lower()):
-        die(f"user '{a.name}' does not exist")
+        die(f"пользователя «{a.name}» нет")
     try:
         update_user(con, a.name, password=ask_new_password(a.name))
     except ValueError as e:
@@ -636,7 +636,7 @@ def cmd_shares(_a) -> None:
 def cmd_unshare(a) -> None:
     con = cli_db()
     if not get_share(con, a.token):
-        die(f"no such link: {a.token}")
+        die(f"ссылки {a.token} нет")
     delete_share(con, a.token)
     print("Ссылка отключена.")
 
@@ -645,7 +645,7 @@ def cmd_tglink(a) -> None:
     con = cli_db()
     user = get_user(con, a.name.lower())
     if not user:
-        die(f"user '{a.name}' does not exist")
+        die(f"пользователя «{a.name}» нет")
     code = tg_new_code(con, user["id"])
     bot = bot_username(con)
     if bot:
@@ -659,7 +659,7 @@ def cmd_tgunlink(a) -> None:
     con = cli_db()
     user = get_user(con, a.name.lower())
     if not user:
-        die(f"user '{a.name}' does not exist")
+        die(f"пользователя «{a.name}» нет")
     tg_unlink(con, user["id"])
     print(f"Telegram отвязан от {user['name']}.")
 
@@ -672,12 +672,12 @@ def cmd_config(a) -> None:
         pairs = [line.rstrip("\r\n") for line in sys.stdin if line.strip()]
     for item in pairs:
         if "=" not in item:
-            die(f"expected KEY=VALUE, got: {item}")
+            die(f"ожидается КЛЮЧ=ЗНАЧЕНИЕ, получено: {item}")
         key, value = item.split("=", 1)
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
-            die(f"bad key: {key}")
+            die(f"недопустимый ключ: {key}")
         if any(c in value for c in "\n\r"):
-            die("value must be one line")
+            die("значение должно быть в одну строку")
         updates[key] = value if value != "" else None
     write_env(updates)
 
@@ -685,9 +685,9 @@ def cmd_config(a) -> None:
 def cmd_fixperms(_a) -> None:
     ids = owner_ids()
     if ids is None:
-        die("VAULT_UID/VAULT_GID not found in .env (run init first)")
+        die("в .env нет VAULT_UID/VAULT_GID (сначала запустите ./install.sh)")
     if getattr(os, "geteuid", lambda: -1)() != 0:
-        die("run as root: sudo python3 vaultctl.py fixperms")
+        die("запустите от root: sudo python3 vaultctl.py fixperms")
     fix_owner(files_dir(), data_dir(), recursive=True)
     print(f"Владелец files/ и data/ теперь uid={ids[0]} gid={ids[1]}")
 

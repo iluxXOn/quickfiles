@@ -28,7 +28,7 @@ class HttpError(Exception):
 
 
 def not_found():
-    return HttpError(404, "No such file or directory")
+    return HttpError(404, "Файл или папка не найдены")
 
 
 def is_hidden(name: str) -> bool:
@@ -41,9 +41,9 @@ def inside(path: Path, root: Path) -> bool:
 
 def clean_name(name: str) -> str:
     if not name or name in (".", "..") or "/" in name or "\x00" in name or len(name.encode()) > 255:
-        raise HttpError(400, f"invalid name: {name!r}")
+        raise HttpError(400, f"Недопустимое имя: {name!r}")
     if is_hidden(name) or name == STAGING.name:
-        raise HttpError(400, f"names starting with '.' are not allowed: {name}")
+        raise HttpError(400, f"Имя не может начинаться с точки: {name}")
     return name
 
 
@@ -67,9 +67,9 @@ def user_root(user) -> Path:
     try:
         root = FILES_DIR.joinpath(*home.split("/")).resolve(strict=True)
     except (OSError, RuntimeError):
-        raise HttpError(404, f"your home folder /{home} does not exist")
+        raise HttpError(404, f"Ваша папка /{home} не найдена")
     if not inside(root, FILES_DIR) or not root.is_dir():
-        raise HttpError(404, f"your home folder /{home} does not exist")
+        raise HttpError(404, f"Ваша папка /{home} не найдена")
     return root
 
 
@@ -88,7 +88,7 @@ def resolve_entry(root: Path, rel: str) -> Path:
     """Сам элемент без раскрытия последнего симлинка — для удаления и перемещения."""
     parts = split_rel(rel)
     if not parts:
-        raise HttpError(400, "refusing to modify your home folder itself")
+        raise HttpError(400, "Нельзя изменить саму вашу корневую папку")
     parent = resolve(root, "/".join(parts[:-1]))
     entry = parent / parts[-1]
     if not parent.is_dir() or not os.path.lexists(entry):
@@ -100,10 +100,10 @@ def resolve_new(root: Path, rel: str) -> Path:
     """Путь для нового элемента: родитель должен существовать."""
     raw = [p for p in (rel or "").split("/") if p not in ("", ".")]
     if not raw:
-        raise HttpError(400, "missing name")
+        raise HttpError(400, "Не указано имя")
     parent = resolve(root, "/".join(raw[:-1]))
     if not parent.is_dir():
-        raise HttpError(400, "Not a directory")
+        raise HttpError(400, "Это не папка")
     return parent / clean_name(raw[-1])
 
 
@@ -115,7 +115,7 @@ def make_dirs(base: Path, parts, limit: Path) -> Path:
         if os.path.lexists(p):
             real = p.resolve()
             if not inside(real, limit) or not real.is_dir():
-                raise HttpError(409, f"File exists and is not a directory: {name}")
+                raise HttpError(409, f"«{name}» уже есть, и это не папка")
             p = real
         else:
             p.mkdir(mode=0o755)
@@ -197,7 +197,7 @@ def free_name(parent: Path, name: str) -> Path:
         candidate = parent / f"{stem} ({n}){ext}"
         if not os.path.lexists(candidate):
             return candidate
-    raise HttpError(409, "too many files with this name")
+    raise HttpError(409, "Слишком много файлов с таким именем")
 
 
 def move_into_place(src: Path, dst: Path) -> None:
@@ -218,14 +218,14 @@ def human(n: int) -> str:
 
 
 def human_long(n) -> str:
-    """3.4 MB — для сообщений человеку."""
+    """3,4 МБ — для сообщений человеку."""
     if n is None:
         return "—"
     if n < 1024:
-        return f"{n} B"
+        return f"{n} Б"
     v = n / 1024
-    for unit in ("KB", "MB", "GB", "TB"):
-        if v < 1024 or unit == "TB":
-            return f"{v:.1f} {unit}" if v < 10 else f"{v:.0f} {unit}"
+    for unit in ("КБ", "МБ", "ГБ", "ТБ"):
+        if v < 1024 or unit == "ТБ":
+            return (f"{v:.1f}" if v < 10 else f"{v:.0f}").replace(".", ",") + f" {unit}"
         v /= 1024
     return str(n)

@@ -20,7 +20,13 @@ export function h(tag, props, ...kids) {
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-export const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
+/** Русские окончания: plural(5, 'файл', 'файла', 'файлов') -> «5 файлов». */
+export function plural(n, one, few, many) {
+  const n10 = n % 10;
+  const n100 = n % 100;
+  const word = n10 === 1 && n100 !== 11 ? one : n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14) ? few : many;
+  return `${n} ${word}`;
+}
 
 // ---------------------------------------------------------------- API --
 export class AuthLost extends Error {}
@@ -39,60 +45,64 @@ export async function api(url, { method = 'GET', body } = {}) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new Error('Connection to the server was lost');
+    throw new Error('Нет связи с сервером');
   }
   let data = {};
   try { data = await res.json(); } catch { /* not json */ }
   if (res.status === 401 && lostHandler && !url.startsWith('/api/login')) {
     lostHandler();
-    throw new AuthLost('Session expired');
+    throw new AuthLost('Сессия истекла');
   }
   return { ok: res.ok, status: res.status, data };
 }
-export const errText = (r) => (r.data && r.data.error) || `Server error ${r.status}`;
+export const errText = (r) => (r.data && r.data.error) || `Ошибка сервера (${r.status})`;
 export const qs = (segs) => encodeURIComponent(segs.join('/'));
 export const dlUrl = (segs, inline = false) => '/dl/' + segs.map(encodeURIComponent).join('/') + (inline ? '?inline=1' : '');
 
 // ------------------------------------------------------------- format --
-const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const pad2 = (n) => String(n).padStart(2, '0');
+const DAY_MONTH = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short' });
+const FULL_DATE = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' });
+const DATE_TIME = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const num = (v) => String(v).replace('.', ','); // 3,4 МБ — десятичная запятая
 
 export function humanSize(n) {
   if (n == null) return '—';
-  if (n < 1024) return `${n} B`;
-  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  if (n < 1024) return `${n} Б`;
+  const units = ['КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ'];
   let v = n / 1024;
   let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+  return `${num(v < 10 ? v.toFixed(1) : Math.round(v))} ${units[i]}`;
 }
+/** Сегодня — «14:03», в этом году — «29 нояб.», раньше — «29 нояб. 2024 г.» */
 export function fmtDate(ts) {
   if (!ts) return '—';
   const d = new Date(ts * 1000);
   const now = new Date();
   if (d.toDateString() === now.toDateString()) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  if (d.getFullYear() === now.getFullYear()) return `${MON[d.getMonth()]} ${d.getDate()}`;
-  return `${MON[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+  if (d.getFullYear() === now.getFullYear()) return DAY_MONTH.format(d);
+  return FULL_DATE.format(d);
 }
 export function fmtDateTime(ts) {
-  if (!ts) return '';
-  const d = new Date(ts * 1000);
-  return `${MON[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return ts ? DATE_TIME.format(new Date(ts * 1000)) : '';
 }
 export function fmtDuration(s) {
   if (!isFinite(s)) return '…';
-  if (s < 1) return '<1s';
-  if (s < 60) return `${Math.round(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${pad2(Math.round(s % 60))}s`;
-  return `${Math.floor(s / 3600)}h ${pad2(Math.floor((s % 3600) / 60))}m`;
+  if (s < 1) return '<1 с';
+  if (s < 60) return `${Math.round(s)} с`;
+  if (s < 3600) return `${Math.floor(s / 60)} мин ${pad2(Math.round(s % 60))} с`;
+  return `${Math.floor(s / 3600)} ч ${pad2(Math.floor((s % 3600) / 60))} мин`;
 }
+/** Когда истекает ссылка: «через 5 мин», «через 3 ч», «через 6 дней», «истекла», «никогда». */
 export function fmtIn(ts) {
-  if (!ts) return 'never';
+  if (!ts) return 'никогда';
   const s = ts - Date.now() / 1000;
-  if (s <= 0) return 'expired';
-  if (s < 3600) return `in ${Math.max(1, Math.round(s / 60))} min`;
-  if (s < 86400) return `in ${Math.round(s / 3600)} h`;
-  return `in ${Math.round(s / 86400)} days`;
+  if (s <= 0) return 'истекла';
+  if (s < 3600) return `через ${Math.max(1, Math.round(s / 60))} мин`;
+  const hours = Math.round(s / 3600);
+  if (hours < 24) return `через ${hours} ч`;
+  return `через ${plural(Math.round(s / 86400), 'день', 'дня', 'дней')}`;
 }
 
 // ------------------------------------------------------- типы файлов --

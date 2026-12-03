@@ -30,7 +30,7 @@ core.load_env_into_os()
 
 import storage  # noqa: E402 — после загрузки .env
 from storage import (  # noqa: E402
-    FILES_DIR, STAGING, HttpError, clean_name, entry_info, free_name, human, inside, make_dirs,
+    FILES_DIR, STAGING, HttpError, clean_name, entry_info, free_name, inside, make_dirs,
     move_into_place, norm, not_found, scan_dir, split_rel, storage_rel, user_root, walk,
 )
 os.umask(0o022)  # загруженные файлы: 644, папки: 755
@@ -144,11 +144,11 @@ def _http_error(e):
 @app.errorhandler(OSError)
 def _os_error(e):
     if isinstance(e, FileNotFoundError):
-        return jsonify(error="No such file or directory"), 404
+        return jsonify(error="Файл или папка не найдены"), 404
     if isinstance(e, PermissionError):
-        return jsonify(error="Permission denied (check file owner: vaultctl.py fixperms)"), 403
+        return jsonify(error="Нет доступа к файлу на сервере (проверьте владельца: vaultctl.py fixperms)"), 403
     if e.errno == errno.ENOSPC:
-        return jsonify(error="No space left on device"), 507
+        return jsonify(error="На диске сервера закончилось место"), 507
     log.exception("os error")
     return jsonify(error=e.strerror or "I/O error"), 500
 
@@ -161,10 +161,10 @@ def csrf_guard():
         return None
     # Свой заголовок нельзя отправить с чужого сайта без CORS — это отсекает CSRF.
     if request.headers.get("X-Vault") != "1":
-        return jsonify(error="bad request"), 400
+        return jsonify(error="Неверный запрос"), 400
     origin = request.headers.get("Origin")
     if origin and urlparse(origin).netloc != request.host:
-        return jsonify(error="bad origin"), 403
+        return jsonify(error="Запрос с чужого сайта отклонён"), 403
     return None
 
 
@@ -271,10 +271,10 @@ def need(perms: str = ""):
             user = current_user()
             if user is None:
                 drain_body()
-                return jsonify(error="not logged in"), 401
+                return jsonify(error="Вы не вошли"), 401
             if perms and not any(has(user, p) for p in perms):
                 drain_body()
-                return jsonify(error="Permission denied"), 403
+                return jsonify(error="Недостаточно прав"), 403
             return view(*args, **kwargs)
         return wrapper
     return deco
@@ -397,15 +397,15 @@ def api_passwd():
     target = str(payload.get("user") or me_["name"]).strip().lower()
     if target != me_["name"]:
         if not has(me_, "a"):
-            raise HttpError(403, "Permission denied")
+            raise HttpError(403, "Недостаточно прав")
     else:
         ip = client_ip()
         wait = limiter.begin(ip)
         if wait:
-            raise HttpError(429, "too many attempts", retry_after=wait)
+            raise HttpError(429, "Слишком много попыток, попробуйте позже", retry_after=wait)
         with hash_slots:
             if not core.verify_password(str(payload.get("current", "")), me_["pw"]):
-                raise HttpError(403, "current password is incorrect")
+                raise HttpError(403, "Текущий пароль неверный")
         limiter.success(ip)
     try:
         user = core.update_user(db(), target, password=str(payload.get("new", "")))
@@ -451,13 +451,13 @@ def api_df():
 def api_cat():
     target = resolve(request.args.get("path", ""))
     if target.is_dir():
-        raise HttpError(400, "Is a directory")
+        raise HttpError(400, "Это папка")
     size = target.stat().st_size
     if size > CAT_MAX_BYTES:
-        raise HttpError(400, f"file is too large to display ({size} bytes), use: get")
+        raise HttpError(400, f"Файл слишком большой для просмотра ({storage.human_long(size)}) — скачайте его")
     data = target.read_bytes()
     if b"\x00" in data[:8192]:
-        raise HttpError(400, "binary file, use: get")
+        raise HttpError(400, "Это не текстовый файл — скачайте его")
     return jsonify(text=data.decode("utf-8", errors="replace"))
 
 
@@ -468,7 +468,7 @@ def api_walk():
     root = get_root()
     base = resolve(request.args.get("path", ""))
     if not base.is_dir():
-        raise HttpError(400, "Not a directory")
+        raise HttpError(400, "Это не папка")
     pattern = request.args.get("q", "").strip().casefold()
     if pattern and not any(c in pattern for c in "*?["):
         pattern = f"*{pattern}*"
@@ -496,7 +496,7 @@ def download(rel=""):
     if user is None:
         return redirect("/")
     if not has(user, "r"):
-        return jsonify(error="Permission denied: your account can't download"), 403
+        return jsonify(error="У вашего аккаунта нет права скачивать файлы"), 403
     target = resolve(rel)
     name = norm(rel).rsplit("/", 1)[-1] or (user["home"].rsplit("/", 1)[-1] if user["home"] else HOST)
     if target.is_dir():
@@ -550,10 +550,10 @@ def zip_selected():
     if user is None:
         return redirect("/")
     if not has(user, "r"):
-        return jsonify(error="Permission denied: your account can't download"), 403
+        return jsonify(error="У вашего аккаунта нет права скачивать файлы"), 403
     paths = request.args.getlist("p")
     if not paths or len(paths) > 1000:
-        raise HttpError(400, "nothing selected")
+        raise HttpError(400, "Ничего не выбрано")
     entries = []
     for rel in paths:
         target = resolve(rel)
@@ -655,7 +655,7 @@ uploads = Uploads()
 def get_upload(uid: str) -> dict:
     it = uploads.items.get(uid)
     if it is None or it["uid"] != g.user["id"]:
-        raise HttpError(404, "upload not found (expired?)")
+        raise HttpError(404, "Загрузка не найдена (возможно, устарела)")
     return it
 
 
@@ -663,28 +663,28 @@ def get_upload(uid: str) -> dict:
 @need("w")
 def upload_start():
     if not WRITABLE:
-        raise HttpError(503, "storage is read-only")
+        raise HttpError(503, "Хранилище доступно только для чтения")
     p = json_body()
     try:
         size = int(p.get("size"))
     except (TypeError, ValueError):
-        raise HttpError(400, "bad size")
+        raise HttpError(400, "Неверный размер файла")
     if size < 0:
-        raise HttpError(400, "bad size")
+        raise HttpError(400, "Неверный размер файла")
     if MAX_UPLOAD and size > MAX_UPLOAD:
-        raise HttpError(413, f"file is too large (limit {human(MAX_UPLOAD)})")
+        raise HttpError(413, f"Файл слишком большой (максимум {storage.human_long(MAX_UPLOAD)})")
     parts = [x for x in str(p.get("name", "")).split("/") if x not in ("", ".")]
     if not parts or len(parts) > 32:
-        raise HttpError(400, "bad file name")
+        raise HttpError(400, "Недопустимое имя файла")
     for x in parts:
         clean_name(x)
     dest_dir = resolve(str(p.get("dir", "")))
     if not dest_dir.is_dir():
-        raise HttpError(400, "Not a directory")
+        raise HttpError(400, "Это не папка")
     uploads.cleanup()
     free = shutil.disk_usage(FILES_DIR).free
     if size > free - uploads.reserved() - MIN_FREE:
-        raise HttpError(507, f"not enough free space on the server ({human(max(0, free - MIN_FREE))} available)")
+        raise HttpError(507, f"На сервере не хватает места (свободно {storage.human_long(max(0, free - MIN_FREE))})")
     mtime = p.get("mtime")
     mtime = int(mtime) if isinstance(mtime, (int, float)) and 0 < mtime < 2**33 else None
     uid = secrets.token_urlsafe(18)
@@ -709,15 +709,15 @@ def upload_chunk(uid):
         offset = -1
     length = request.content_length
     if length is None:
-        raise HttpError(411, "Content-Length required")
+        raise HttpError(411, "Нужен заголовок Content-Length")
     if length > CHUNK_MAX:
-        raise HttpError(413, "chunk is too large")
+        raise HttpError(413, "Слишком большой фрагмент файла")
     with it["lock"]:
         current = it["part"].stat().st_size
         if offset < 0 or offset > current:
-            raise HttpError(409, "offset mismatch", offset=current)
+            raise HttpError(409, "Смещение не совпадает", offset=current)
         if offset + length > it["size"]:
-            raise HttpError(400, "chunk exceeds the declared file size")
+            raise HttpError(400, "Фрагмент выходит за размер файла")
         request.max_content_length = CHUNK_MAX
         stream = request.stream
         written = 0
@@ -733,7 +733,7 @@ def upload_chunk(uid):
         it["offset"] = offset + written
         it["t"] = time.time()
     if written != length:
-        raise HttpError(400, "incomplete chunk", offset=it["offset"])
+        raise HttpError(400, "Фрагмент получен не полностью", offset=it["offset"])
     return jsonify(offset=it["offset"])
 
 
@@ -744,9 +744,9 @@ def upload_done(uid):
     with it["lock"]:
         have = it["part"].stat().st_size
         if have != it["size"]:
-            raise HttpError(409, "upload is incomplete", offset=have)
+            raise HttpError(409, "Файл загружен не полностью", offset=have)
         if not it["dir"].is_dir():
-            raise HttpError(409, "destination folder was removed")
+            raise HttpError(409, "Папку, в которую шла загрузка, удалили")
         renamed = overwritten = False
         with uploads.move_lock:
             parent = make_dirs(it["dir"], it["parts"][:-1], get_root())
@@ -788,13 +788,13 @@ def api_mkdir():
     rel = str(p.get("path", ""))
     raw = [x for x in rel.split("/") if x not in ("", ".")]
     if not raw:
-        raise HttpError(400, "missing operand")
+        raise HttpError(400, "Не указано имя")
     if p.get("parents"):
         made = make_dirs(get_root(), raw, get_root())
     else:
         made = resolve_new(rel)
         if os.path.lexists(made):
-            raise HttpError(409, "File exists")
+            raise HttpError(409, "Такое имя уже занято")
         made.mkdir(mode=0o755)
     log.info("mkdir user=%s dir=%s", g.user["name"], rel_of(made))
     return jsonify(ok=True)
@@ -811,7 +811,7 @@ def api_rm():
     elif p.get("recursive"):
         shutil.rmtree(entry)
     else:
-        raise HttpError(409, "Is a directory (use rm -r)")
+        raise HttpError(409, "Это папка — её можно удалить только вместе с содержимым")
     core.share_paths_removed(db(), store_path)
     log.info("rm user=%s path=%s", g.user["name"], rel_of(entry))
     return jsonify(ok=True)
@@ -832,9 +832,9 @@ def api_mv():
     else:
         dest = resolve_new(dst_rel)         # mv старое новое -> переименование
     if os.path.lexists(dest):
-        raise HttpError(409, f"File exists: {dest.name}")
+        raise HttpError(409, f"Имя «{dest.name}» уже занято")
     if src.is_dir() and not src.is_symlink() and inside(dest.parent.resolve(), src.resolve()):
-        raise HttpError(400, "cannot move a folder into itself")
+        raise HttpError(400, "Нельзя переместить папку внутрь неё самой")
     old_store = storage_rel(src)
     move_into_place(src, dest)
     core.share_paths_moved(db(), old_store, storage_rel(dest))
@@ -881,7 +881,7 @@ def api_usermod(name):
     p = json_body()
     fields = {k: str(p[k]) for k in ("perms", "home", "password") if k in p}
     if not fields:
-        raise HttpError(400, "nothing to change")
+        raise HttpError(400, "Нечего менять")
     try:
         user = core.update_user(db(), name, **fields)
     except ValueError as e:
@@ -897,7 +897,7 @@ def api_usermod(name):
 @need("a")
 def api_userdel(name):
     if name.strip().lower() == g.user["name"]:
-        raise HttpError(400, "you cannot delete yourself")
+        raise HttpError(400, "Нельзя удалить самого себя")
     try:
         core.delete_user(db(), name)
     except ValueError as e:
@@ -945,14 +945,14 @@ def can_share(user) -> bool:
 @need("s")
 def api_share_create():
     if not can_share(g.user):
-        raise HttpError(403, "Permission denied")
+        raise HttpError(403, "Недостаточно прав")
     p = json_body()
     target = resolve(str(p.get("path", "")))
     expires_in, max_dl = p.get("expires_in"), p.get("max_downloads")
     if expires_in is not None and not (isinstance(expires_in, int) and 60 <= expires_in <= 10 * 365 * 86400):
-        raise HttpError(400, "bad expiry")
+        raise HttpError(400, "Неверный срок действия")
     if max_dl is not None and not (isinstance(max_dl, int) and 1 <= max_dl <= 1_000_000):
-        raise HttpError(400, "bad download limit")
+        raise HttpError(400, "Неверный лимит скачиваний")
     store = str(target.relative_to(FILES_DIR)) if target != FILES_DIR else ""
     share = core.create_share(db(), store, g.user["id"],
                               int(time.time()) + expires_in if expires_in else None, max_dl)
@@ -979,7 +979,7 @@ def api_share_list():
 def api_share_delete(token):
     share = core.get_share(db(), token)
     if share is None or (share["uid"] != g.user["id"] and not has(g.user, "a")):
-        raise HttpError(404, "link not found")
+        raise HttpError(404, "Ссылка не найдена")
     core.delete_share(db(), token)
     log.info("share revoke user=%s path=/%s", g.user["name"], share["path"])
     return jsonify(ok=True)
@@ -987,7 +987,7 @@ def api_share_delete(token):
 
 def share_page(status: int, title: str, body: str, meta: str = "") -> Response:
     page = (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="robots" content="noindex, nofollow"><meta name="color-scheme" content="dark">'
         f"<title>{html.escape(title)}</title>{meta}"
@@ -1000,10 +1000,10 @@ def share_page(status: int, title: str, body: str, meta: str = "") -> Response:
 
 def gone_page(status: int = 410) -> Response:
     url = html.escape(request.url)
-    return share_page(status, "Link expired", (
+    return share_page(status, "Ссылка недействительна", (
         f'<p class="cmd"><span class="p">$</span> wget {url}</p>'
-        '<p class="err">ERROR: this link has expired or was removed.</p>'
-        '<p class="dim">Ask the person who sent it to share the file again.</p>'))
+        '<p class="err">ОШИБКА: срок действия ссылки истёк или её отключили.</p>'
+        '<p class="dim">Попросите того, кто её прислал, поделиться файлом ещё раз.</p>'))
 
 
 def resolve_storage(path: str, root: Path) -> Path:
@@ -1040,7 +1040,7 @@ def public_share(token):
 
     if BOT_UA.search(request.headers.get("User-Agent", "")):
         # превью для мессенджеров — не считается скачиванием
-        desc = "folder · downloads as .zip" if is_dir else f"{human(target.stat().st_size)} · shared file"
+        desc = "папка · скачивается архивом .zip" if is_dir else f"{storage.human_long(target.stat().st_size)} · файл"
         meta = (f'<meta property="og:title" content="{html.escape(name)}">'
                 f'<meta property="og:description" content="{html.escape(desc)}">'
                 f'<meta property="og:site_name" content="{html.escape(HOST)}">')
@@ -1082,7 +1082,7 @@ def api_telegram():
 def api_telegram_link():
     bot = core.bot_username(db())
     if not bot:
-        raise HttpError(503, "Telegram bot is not configured on this server")
+        raise HttpError(503, "Telegram-бот на этом сервере не настроен")
     code = core.tg_new_code(db(), g.user["id"])
     return jsonify(bot=bot, code=code, url=f"https://t.me/{bot}?start={code}", expires_in=core.TG_CODE_TTL)
 
