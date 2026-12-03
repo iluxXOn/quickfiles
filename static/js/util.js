@@ -1,4 +1,5 @@
 // Общие утилиты: создание DOM, запросы к API, форматирование, типы файлов.
+import { t, tp, lang } from './i18n.js';
 
 /** h('div', {class: 'x', onclick: fn}, 'text', child) — короткий способ собрать DOM. */
 export function h(tag, props, ...kids) {
@@ -20,13 +21,6 @@ export function h(tag, props, ...kids) {
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-/** Русские окончания: plural(5, 'файл', 'файла', 'файлов') -> «5 файлов». */
-export function plural(n, one, few, many) {
-  const n10 = n % 10;
-  const n100 = n % 100;
-  const word = n10 === 1 && n100 !== 11 ? one : n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14) ? few : many;
-  return `${n} ${word}`;
-}
 
 // ---------------------------------------------------------------- API --
 export class AuthLost extends Error {}
@@ -35,7 +29,7 @@ export function onAuthLost(fn) { lostHandler = fn; }
 export function triggerAuthLost() { if (lostHandler) lostHandler(); }
 
 export async function api(url, { method = 'GET', body } = {}) {
-  const headers = { Accept: 'application/json' };
+  const headers = { Accept: 'application/json', 'X-Lang': lang };
   if (method !== 'GET') headers['X-Vault'] = '1'; // защита от CSRF, сервер её проверяет
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res;
@@ -45,37 +39,38 @@ export async function api(url, { method = 'GET', body } = {}) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new Error('Нет связи с сервером');
+    throw new Error(t('Connection to the server was lost'));
   }
   let data = {};
   try { data = await res.json(); } catch { /* not json */ }
   if (res.status === 401 && lostHandler && !url.startsWith('/api/login')) {
     lostHandler();
-    throw new AuthLost('Сессия истекла');
+    throw new AuthLost(t('Session expired'));
   }
   return { ok: res.ok, status: res.status, data };
 }
-export const errText = (r) => (r.data && r.data.error) || `Ошибка сервера (${r.status})`;
+export const errText = (r) => (r.data && r.data.error) || t('Server error ({0})', r.status);
 export const qs = (segs) => encodeURIComponent(segs.join('/'));
 export const dlUrl = (segs, inline = false) => '/dl/' + segs.map(encodeURIComponent).join('/') + (inline ? '?inline=1' : '');
 
 // ------------------------------------------------------------- format --
 const pad2 = (n) => String(n).padStart(2, '0');
-const DAY_MONTH = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short' });
-const FULL_DATE = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' });
-const DATE_TIME = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-const num = (v) => String(v).replace('.', ','); // 3,4 МБ — десятичная запятая
+const LOCALE = lang === 'ru' ? 'ru-RU' : 'en-US';
+const DAY_MONTH = new Intl.DateTimeFormat(LOCALE, { day: 'numeric', month: 'short' });
+const FULL_DATE = new Intl.DateTimeFormat(LOCALE, { day: 'numeric', month: 'short', year: 'numeric' });
+const DATE_TIME = new Intl.DateTimeFormat(LOCALE, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const UNITS = lang === 'ru' ? ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ'] : ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+const num = (v) => (lang === 'ru' ? String(v).replace('.', ',') : String(v)); // по-русски 3,4 МБ
 
 export function humanSize(n) {
   if (n == null) return '—';
-  if (n < 1024) return `${n} Б`;
-  const units = ['КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ'];
+  if (n < 1024) return `${n} ${UNITS[0]}`;
   let v = n / 1024;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${num(v < 10 ? v.toFixed(1) : Math.round(v))} ${units[i]}`;
+  let i = 1;
+  while (v >= 1024 && i < UNITS.length - 1) { v /= 1024; i++; }
+  return `${num(v < 10 ? v.toFixed(1) : Math.round(v))} ${UNITS[i]}`;
 }
-/** Сегодня — «14:03», в этом году — «29 нояб.», раньше — «29 нояб. 2024 г.» */
+/** Сегодня — «14:03», в этом году — «Nov 29», раньше — «Nov 29, 2024». */
 export function fmtDate(ts) {
   if (!ts) return '—';
   const d = new Date(ts * 1000);
@@ -89,23 +84,23 @@ export function fmtDateTime(ts) {
 }
 export function fmtDuration(s) {
   if (!isFinite(s)) return '…';
-  if (s < 1) return '<1 с';
-  if (s < 60) return `${Math.round(s)} с`;
-  if (s < 3600) return `${Math.floor(s / 60)} мин ${pad2(Math.round(s % 60))} с`;
-  return `${Math.floor(s / 3600)} ч ${pad2(Math.floor((s % 3600) / 60))} мин`;
+  if (s < 1) return t('<1s');
+  if (s < 60) return t('{0}s', Math.round(s));
+  if (s < 3600) return t('{0}m {1}s', Math.floor(s / 60), pad2(Math.round(s % 60)));
+  return t('{0}h {1}m', Math.floor(s / 3600), pad2(Math.floor((s % 3600) / 60)));
 }
-/** Когда истекает ссылка: «через 5 мин», «через 3 ч», «через 6 дней», «истекла», «никогда». */
+/** Когда истекает ссылка: «in 5 min», «in 3 h», «in 6 days», «expired», «never». */
 export function fmtIn(ts) {
-  if (!ts) return 'никогда';
+  if (!ts) return t('never');
   const s = ts - Date.now() / 1000;
-  if (s <= 0) return 'истекла';
-  if (s < 3600) return `через ${Math.max(1, Math.round(s / 60))} мин`;
+  if (s <= 0) return t('expired');
+  if (s < 3600) return t('in {0} min', Math.max(1, Math.round(s / 60)));
   const hours = Math.round(s / 3600);
-  if (hours < 24) return `через ${hours} ч`;
-  return `через ${plural(Math.round(s / 86400), 'день', 'дня', 'дней')}`;
+  if (hours < 24) return t('in {0} h', hours);
+  return t('in {0}', tp(Math.round(s / 86400), 'day'));
 }
 
-// ------------------------------------------------------- типы файлов --
+// ---------------------------------------------------------- file types --
 const EXT = {};
 const addExt = (kind, list) => list.split(' ').forEach((e) => { EXT[e] = kind; });
 addExt('archive', 'zip tar gz tgz bz2 xz zst 7z rar iso img dmg deb rpm apk jar lz lzma cab');
@@ -155,9 +150,9 @@ export async function copyText(text) {
 // ------------------------------------------------------------- themes --
 export const THEMES = ['default', 'matrix', 'amber'];
 export function getTheme() { try { return localStorage.getItem('vault.theme') || 'default'; } catch { return 'default'; } }
-export function applyTheme(t) {
-  THEMES.forEach((name) => document.body.classList.toggle('theme-' + name, name === t && t !== 'default'));
-  try { localStorage.setItem('vault.theme', t); } catch { /* ignore */ }
+export function applyTheme(theme) {
+  THEMES.forEach((name) => document.body.classList.toggle('theme-' + name, name === theme && theme !== 'default'));
+  try { localStorage.setItem('vault.theme', theme); } catch { /* ignore */ }
   const bg = getComputedStyle(document.body).getPropertyValue('--bg').trim();
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta && bg) meta.setAttribute('content', bg);

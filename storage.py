@@ -8,9 +8,11 @@ import errno
 import os
 import shutil
 import stat
+import unicodedata
 from pathlib import Path
 
 import vaultctl as core
+from i18n import M, human_size, tr
 
 SHOW_HIDDEN = (os.environ.get("VAULT_SHOW_HIDDEN") or "").strip().lower() in ("1", "true", "yes", "on")
 FILES_DIR = core.files_dir().resolve()
@@ -19,16 +21,24 @@ MAX_LIST = 5000                           # максимум элементов 
 
 
 class HttpError(Exception):
-    """Ошибка с HTTP-статусом. Сайт превращает её в JSON-ответ, бот — в сообщение."""
+    """Ошибка с HTTP-статусом. Сайт превращает её в JSON-ответ, бот — в сообщение.
+    message — английский текст или M(...); text(lang) переводит его."""
 
-    def __init__(self, status: int, message: str, **extra):
+    def __init__(self, status: int, message, **extra):
         super().__init__(message)
         self.status = status
+        self.message = message
         self.extra = extra
+
+    def text(self, lang: str = "en") -> str:
+        return tr(self.message, lang)
+
+    def __str__(self) -> str:
+        return self.text("en")
 
 
 def not_found():
-    return HttpError(404, "Файл или папка не найдены")
+    return HttpError(404, "File or folder not found")
 
 
 def is_hidden(name: str) -> bool:
@@ -39,11 +49,21 @@ def inside(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+# Невидимые символы, переворачивающие текст (U+202E и т. п.): «фото\u202egpj.exe» выглядит как «фотоexe.jpg».
+BIDI = set("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def bad_chars(name: str) -> bool:
+    return any(c in BIDI or unicodedata.category(c) == "Cc" for c in name)
+
+
 def clean_name(name: str) -> str:
-    if not name or name in (".", "..") or "/" in name or "\x00" in name or len(name.encode()) > 255:
-        raise HttpError(400, f"Недопустимое имя: {name!r}")
+    if not name or name in (".", "..") or "/" in name or len(name.encode()) > 255:
+        raise HttpError(400, M("Invalid name: {0}", repr(name)))
+    if bad_chars(name):
+        raise HttpError(400, "The name contains control or invisible characters")
     if is_hidden(name) or name == STAGING.name:
-        raise HttpError(400, f"Имя не может начинаться с точки: {name}")
+        raise HttpError(400, M("Name cannot start with a dot: {0}", name))
     return name
 
 
@@ -67,9 +87,9 @@ def user_root(user) -> Path:
     try:
         root = FILES_DIR.joinpath(*home.split("/")).resolve(strict=True)
     except (OSError, RuntimeError):
-        raise HttpError(404, f"Ваша папка /{home} не найдена")
+        raise HttpError(404, M("Your folder /{0} was not found", home))
     if not inside(root, FILES_DIR) or not root.is_dir():
-        raise HttpError(404, f"Ваша папка /{home} не найдена")
+        raise HttpError(404, M("Your folder /{0} was not found", home))
     return root
 
 
@@ -88,7 +108,7 @@ def resolve_entry(root: Path, rel: str) -> Path:
     """Сам элемент без раскрытия последнего симлинка — для удаления и перемещения."""
     parts = split_rel(rel)
     if not parts:
-        raise HttpError(400, "Нельзя изменить саму вашу корневую папку")
+        raise HttpError(400, "Your root folder itself cannot be changed")
     parent = resolve(root, "/".join(parts[:-1]))
     entry = parent / parts[-1]
     if not parent.is_dir() or not os.path.lexists(entry):
@@ -100,10 +120,10 @@ def resolve_new(root: Path, rel: str) -> Path:
     """Путь для нового элемента: родитель должен существовать."""
     raw = [p for p in (rel or "").split("/") if p not in ("", ".")]
     if not raw:
-        raise HttpError(400, "Не указано имя")
+        raise HttpError(400, "No name given")
     parent = resolve(root, "/".join(raw[:-1]))
     if not parent.is_dir():
-        raise HttpError(400, "Это не папка")
+        raise HttpError(400, "Not a folder")
     return parent / clean_name(raw[-1])
 
 
@@ -115,7 +135,7 @@ def make_dirs(base: Path, parts, limit: Path) -> Path:
         if os.path.lexists(p):
             real = p.resolve()
             if not inside(real, limit) or not real.is_dir():
-                raise HttpError(409, f"«{name}» уже есть, и это не папка")
+                raise HttpError(409, M("“{0}” already exists and is not a folder", name))
             p = real
         else:
             p.mkdir(mode=0o755)
@@ -197,7 +217,7 @@ def free_name(parent: Path, name: str) -> Path:
         candidate = parent / f"{stem} ({n}){ext}"
         if not os.path.lexists(candidate):
             return candidate
-    raise HttpError(409, "Слишком много файлов с таким именем")
+    raise HttpError(409, "Too many files with this name")
 
 
 def move_into_place(src: Path, dst: Path) -> None:
@@ -217,15 +237,6 @@ def human(n: int) -> str:
     return str(n)
 
 
-def human_long(n) -> str:
-    """3,4 МБ — для сообщений человеку."""
-    if n is None:
-        return "—"
-    if n < 1024:
-        return f"{n} Б"
-    v = n / 1024
-    for unit in ("КБ", "МБ", "ГБ", "ТБ"):
-        if v < 1024 or unit == "ТБ":
-            return (f"{v:.1f}" if v < 10 else f"{v:.0f}").replace(".", ",") + f" {unit}"
-        v /= 1024
-    return str(n)
+def human_long(n, lang: str = "en") -> str:
+    """3.4 MB / 3,4 МБ — для сообщений человеку."""
+    return human_size(n, lang)

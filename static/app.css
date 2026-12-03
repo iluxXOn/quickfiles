@@ -148,6 +148,26 @@ body.in-app::selection { background: var(--sel); }
   cursor: pointer;
 }
 .user-btn:hover { background: var(--hover-2); }
+/* EN / RU рядом с аккаунтом: клик переключает язык */
+.lang-btn {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  letter-spacing: .06em;
+  cursor: pointer;
+}
+.lang-btn:hover { background: var(--hover-2); color: var(--fg); }
+.lang-btn .ic { width: 15px; height: 15px; }
+.lang-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.lang-btn + .user-btn { margin-left: 0; }
 .user-btn .ic { width: 16px; height: 16px; color: var(--dim); }
 .avatar {
   display: inline-grid;

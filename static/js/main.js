@@ -2,6 +2,7 @@
 import * as login from './login.js';
 import { startDrive, stopDrive } from './drive.js';
 import { api, onAuthLost, applyTheme, getTheme } from './util.js';
+import { t } from './i18n.js';
 
 let host = 'vault';
 let switching = false;
@@ -25,7 +26,7 @@ async function backToLogin(message) {
   enter(r.data);
 }
 
-onAuthLost(() => backToLogin('Сессия истекла или была завершена. Войдите снова.'));
+onAuthLost(() => backToLogin(t('Session expired or was ended. Please log in again.')));
 
 (async () => {
   applyTheme(getTheme());

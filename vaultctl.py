@@ -34,6 +34,8 @@ import sys
 import time
 from pathlib import Path
 
+from i18n import M, tr
+
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
 
@@ -100,13 +102,13 @@ def parse_perms(text: str) -> str:
             if ch in PERMS:
                 found.add(ch)
             elif ch != "-":
-                raise ValueError(f"Неизвестное право «{ch}» (используйте r, w, d, s, a)")
+                raise ValueError(M("Unknown permission “{0}” (use r, w, d, s, a)", ch))
     if "a" in found:
         found = set(PERMS)
     if not found & {"r", "w"}:
-        raise ValueError("Нужно хотя бы одно право: «Скачивание» (r) или «Загрузка» (w)")
+        raise ValueError("At least one permission is needed: “Download” (r) or “Upload” (w)")
     if "s" in found and "r" not in found:
-        raise ValueError("Для права «Ссылки» (s) нужно и право «Скачивание» (r)")
+        raise ValueError("The “Share” permission (s) also needs “Download” (r)")
     return "".join(c for c in PERMS if c in found)
 
 
@@ -119,15 +121,15 @@ def fmt_perms(perms: str) -> str:
 def check_username(name: str) -> str:
     name = (name or "").strip().lower()
     if not USERNAME_RE.match(name):
-        raise ValueError("Недопустимый логин: латинские буквы a-z, цифры и _ . - (до 32 символов, начинается с буквы)")
+        raise ValueError("Invalid user name: use letters a-z, digits and _ . - (up to 32 characters, starting with a letter)")
     return name
 
 
 def check_password(password: str) -> None:
     if len(password) < MIN_PASSWORD_LEN:
-        raise ValueError(f"Пароль слишком короткий (минимум {MIN_PASSWORD_LEN} символов)")
+        raise ValueError(M("Password is too short (at least {0} characters)", MIN_PASSWORD_LEN))
     if len(password) > 1024:
-        raise ValueError("Пароль слишком длинный")
+        raise ValueError("Password is too long")
 
 
 def norm_home(home: str) -> str:
@@ -137,7 +139,7 @@ def norm_home(home: str) -> str:
         parts = parts[1:]
     for p in parts:
         if p == ".." or p.startswith(".") or "\x00" in p:
-            raise ValueError(f"Недопустимая папка: {home}")
+            raise ValueError(M("Invalid folder: {0}", home))
     return "/".join(parts)
 
 
@@ -237,18 +239,18 @@ def create_user(con, name: str, password: str, perms: str = "r", home: str = "")
         con.execute("INSERT INTO users (name, pw, perms, home, created) VALUES (?, ?, ?, ?, ?)",
                     (name, hash_password(password), perms, home, int(time.time())))
     except sqlite3.IntegrityError:
-        raise ValueError(f"Пользователь «{name}» уже существует")
+        raise ValueError(M("User “{0}” already exists", name))
     return get_user(con, name)
 
 
 def update_user(con, name: str, *, perms=None, home=None, password=None):
     user = get_user(con, check_username(name))
     if not user:
-        raise ValueError(f"Пользователя «{name}» нет")
+        raise ValueError(M("No such user: “{0}”", name))
     if perms is not None:
         perms = parse_perms(perms)
         if "a" in user["perms"] and "a" not in perms and admin_count(con) <= 1:
-            raise ValueError("Нельзя забрать права у последнего администратора")
+            raise ValueError("Cannot take admin rights from the last administrator")
     if home is not None:
         home = norm_home(home)
     if password is not None:
@@ -265,9 +267,9 @@ def update_user(con, name: str, *, perms=None, home=None, password=None):
 def delete_user(con, name: str) -> None:
     user = get_user(con, check_username(name))
     if not user:
-        raise ValueError(f"Пользователя «{name}» нет")
+        raise ValueError(M("No such user: “{0}”", name))
     if "a" in user["perms"] and admin_count(con) <= 1:
-        raise ValueError("Нельзя удалить последнего администратора")
+        raise ValueError("Cannot delete the last administrator")
     con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
     con.execute("DELETE FROM shares WHERE uid = ?", (user["id"],))  # его ссылки перестают работать
 
@@ -471,7 +473,7 @@ def ask_new_password(who: str) -> str:
         try:
             check_password(pw)
         except ValueError as e:
-            die(str(e))
+            die(tr(e, "ru"))
         return pw
     while True:
         pw = getpass.getpass(f"Новый пароль для {who}: ")
@@ -496,7 +498,7 @@ def cli_db():
     try:
         return open_db(create=True) if db_path().exists() else open_db()
     except FileNotFoundError as e:
-        die(str(e))
+        die(tr(e, "ru"))
 
 
 def cmd_init(a) -> None:
@@ -523,7 +525,7 @@ def cmd_init(a) -> None:
     try:
         admin = check_username(admin)
     except ValueError as e:
-        die(str(e))
+        die(tr(e, "ru"))
     password = ask_new_password(admin)
 
     st = BASE_DIR.stat()  # сайт будет работать от имени владельца папки проекта
@@ -574,13 +576,13 @@ def cmd_useradd(a) -> None:
         perms = parse_perms(a.perms)
         home = norm_home(a.home)
     except ValueError as e:
-        die(str(e))
+        die(tr(e, "ru"))
     if get_user(con, name):
         die(f"пользователь «{name}» уже существует")
     try:
         user = create_user(con, name, ask_new_password(name), perms, home)
     except ValueError as e:
-        die(str(e))
+        die(tr(e, "ru"))
     ensure_home(home)
     fix_owner(db_path())
     print(f"Создан пользователь {user['name']}: права {fmt_perms(user['perms'])}, папка /{user['home']}")
@@ -593,7 +595,7 @@ def cmd_usermod(a) -> None:
     try:
         user = update_user(con, a.name, perms=a.perms, home=a.home)
     except ValueError as e:
-        die(str(e))
+        die(tr(e, "ru"))
     ensure_home(user["home"])
     print(f"{user['name']}: права {fmt_perms(user['perms'])}, папка /{user['home']}")
 
@@ -605,7 +607,7 @@ def cmd_passwd(a) -> None:
     try:
         update_user(con, a.name, password=ask_new_password(a.name))
     except ValueError as e:
-        die(str(e))
+        die(tr(e, "ru"))
     print("Пароль изменён. Открытые сессии этого пользователя завершены.")
 
 
@@ -616,7 +618,7 @@ def cmd_userdel(a) -> None:
     try:
         delete_user(con, a.name)
     except ValueError as e:
-        die(str(e))
+        die(tr(e, "ru"))
     print(f"Пользователь {a.name} удалён.")
 
 

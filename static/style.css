@@ -75,7 +75,7 @@ body.theme-matrix::after, body.theme-amber::after {
 }
 
 /* ------------------------------------------------------- экран входа --- */
-#term { padding: 14px 18px 28px; }
+#term { padding: 14px 92px 28px 18px; } /* справа место под EN | RU */
 .ln { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; }
 
 #line { display: flex; flex-wrap: wrap; align-items: baseline; }
@@ -119,9 +119,37 @@ body.theme-matrix::after, body.theme-amber::after {
 
 .noscript { padding: 16px; }
 
+/* EN | RU в правом верхнем углу экрана входа */
+.lang-switch {
+  position: fixed;
+  top: 10px;
+  right: 14px;
+  z-index: 101;
+  display: flex;
+  border: 1px solid var(--dim);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.lang-switch button {
+  margin: 0;
+  padding: 3px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+.lang-switch button + button { border-left: 1px solid var(--dim); }
+.lang-switch button:hover { color: var(--fg); }
+.lang-switch button.on { background: var(--dim); color: var(--bg); cursor: default; }
+.lang-switch button:focus-visible { outline: 1px solid var(--fg); outline-offset: -2px; }
+
 @media (max-width: 600px) {
   body { font-size: 13.5px; }
-  #term { padding: 10px 12px 24px; }
+  #term { padding: 42px 12px 24px; } /* на телефоне EN | RU — над текстом */
 }
 @media (prefers-reduced-motion: reduce) {
   .fake-cursor, .brand-cursor, .cursor { animation: none !important; }

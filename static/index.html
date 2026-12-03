@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, interactive-widget=resizes-content">
@@ -13,17 +13,17 @@
   <script type="module" src="/static/js/main.js"></script>
 </head>
 <body>
-  <!-- вход: стилизован под терминал -->
-  <main id="term" aria-label="Вход">
+  <!-- вход: стилизован под терминал (тексты — в static/js/login.js, язык — i18n.js) -->
+  <main id="term" aria-label="Login">
     <div id="out" role="log" aria-live="polite"></div>
     <div id="line" hidden>
       <span id="prompt"></span><span id="fake-cursor" class="fake-cursor" hidden></span><input id="cmd" type="text"
         autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
-        enterkeyhint="go" aria-label="Логин">
+        enterkeyhint="go" aria-label="Login">
     </div>
   </main>
   <!-- файловый менеджер (собирается в static/js/drive.js) -->
   <div id="app" hidden></div>
-  <noscript><p class="noscript">vault: для работы сайта нужен JavaScript.</p></noscript>
+  <noscript><p class="noscript">vault: JavaScript is required. / Для работы сайта нужен JavaScript.</p></noscript>
 </body>
 </html>

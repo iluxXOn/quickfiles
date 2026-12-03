@@ -1,5 +1,6 @@
 // Загрузка файлов кусками с докачкой + панель прогресса (как в Google Drive).
-import { h, api, errText, humanSize, fmtDuration, plural, kindOf, sleep, triggerAuthLost } from './util.js';
+import { h, api, errText, humanSize, fmtDuration, kindOf, sleep, triggerAuthLost } from './util.js';
+import { t, tp } from './i18n.js';
 import { icon } from './icons.js';
 
 const CHUNK = 8 * 1024 * 1024;
@@ -18,8 +19,8 @@ function putChunk(job, offset, blob) {
       if (xhr.status === 200) resolve(d.offset);
       else fail(d.error || `HTTP ${xhr.status}`, { status: xhr.status, data: d });
     };
-    xhr.onerror = () => fail('ошибка сети', { retry: true });
-    xhr.onabort = () => fail('отменено', { aborted: true });
+    xhr.onerror = () => fail(t('network error'), { retry: true });
+    xhr.onabort = () => fail(t('cancelled'), { aborted: true });
     job.xhr = xhr;
     xhr.send(blob);
   });
@@ -57,15 +58,15 @@ export function createUploader({ onFileDone, toast }) {
 
   const title = h('span', { class: 'up-title' });
   const list = h('div', { class: 'up-list' });
-  const panel = h('section', { class: 'up-panel', hidden: true, 'aria-label': 'Загрузки' },
+  const panel = h('section', { class: 'up-panel', hidden: true, 'aria-label': t('Uploads') },
     h('div', { class: 'up-head' }, title,
-      h('button', { class: 'icon-btn sm', type: 'button', title: 'Свернуть', onclick: () => panel.classList.toggle('collapsed') }, icon('chevron-down')),
-      h('button', { class: 'icon-btn sm', type: 'button', title: 'Закрыть', onclick: close }, icon('close'))),
+      h('button', { class: 'icon-btn sm', type: 'button', title: t('Collapse'), onclick: () => panel.classList.toggle('collapsed') }, icon('chevron-down')),
+      h('button', { class: 'icon-btn sm', type: 'button', title: t('Close'), onclick: close }, icon('close'))),
     list);
 
   function close() {
     if (running) {
-      if (!confirm('Отменить все загрузки?')) return;
+      if (!confirm(t('Cancel all uploads?'))) return;
       jobs.forEach(cancel);
     }
     jobs.length = 0;
@@ -80,18 +81,18 @@ export function createUploader({ onFileDone, toast }) {
     if (running) {
       const total = active.reduce((a, j) => a + j.file.size, 0) || 1;
       const sent = active.reduce((a, j) => a + (j.status === 'done' ? j.file.size : j.sent), 0);
-      title.textContent = `Загрузка ${done + 1} из ${active.length} · ${Math.floor((sent / total) * 100)}%`;
+      title.textContent = t('Uploading {0} of {1} · {2}%', done + 1, active.length, Math.floor((sent / total) * 100));
     } else if (failed) {
-      title.textContent = `Загружено: ${done}, с ошибкой: ${failed}`;
+      title.textContent = t('{0} complete, {1} failed', tp(done, 'upload'), failed);
     } else {
-      title.textContent = `Загружено ${plural(done, 'файл', 'файла', 'файлов')}`;
+      title.textContent = t('{0} complete', tp(done, 'upload'));
     }
   }
 
   function makeRow(job) {
     const bar = h('div', { class: 'up-bar' }, h('div', { class: 'up-fill' }));
-    const status = h('span', { class: 'up-status', text: 'В очереди…' });
-    const btn = h('button', { class: 'icon-btn sm', type: 'button', title: 'Отменить', onclick: () => cancel(job) }, icon('close'));
+    const status = h('span', { class: 'up-status', text: t('Waiting…') });
+    const btn = h('button', { class: 'icon-btn sm', type: 'button', title: t('Cancel'), onclick: () => cancel(job) }, icon('close'));
     const row = h('div', { class: 'up-row' },
       icon(kindOf({ name: job.file.name, type: 'file' }), 'k-' + kindOf({ name: job.file.name, type: 'file' })),
       h('div', { class: 'up-main' },
@@ -116,7 +117,7 @@ export function createUploader({ onFileDone, toast }) {
     job.status = 'cancelled';
     if (job.xhr) job.xhr.abort();
     if (job.id && wasActive) api(`/api/upload/${encodeURIComponent(job.id)}`, { method: 'DELETE' }).catch(() => {});
-    setStatus(job, 'Отменено', 'muted');
+    setStatus(job, t('Cancelled'), 'muted');
     finishButton(job, false);
     updateTitle();
   }
@@ -134,11 +135,11 @@ export function createUploader({ onFileDone, toast }) {
       job.ui.bar.firstChild.style.setProperty('width', `${(f * 100).toFixed(1)}%`);
       const secs = (now - t0) / 1000;
       const speed = secs > 0.5 ? sent / secs : 0;
-      setStatus(job, `${humanSize(sent)} из ${humanSize(job.file.size)}` +
-        (speed ? ` · ${humanSize(speed)}/с · осталось ${fmtDuration((job.file.size - sent) / speed)}` : ''));
+      setStatus(job, t('{0} of {1}', humanSize(sent), humanSize(job.file.size)) +
+        (speed ? t(' · {0}/s · {1} left', humanSize(speed), fmtDuration((job.file.size - sent) / speed)) : ''));
       updateTitle();
     };
-    setStatus(job, 'Начинаю…');
+    setStatus(job, t('Starting…'));
     const r = await api('/api/upload', {
       method: 'POST',
       body: {
@@ -159,12 +160,12 @@ export function createUploader({ onFileDone, toast }) {
         retries = 0;
       } catch (e) {
         if (e.aborted || job.status === 'cancelled') return;
-        if (e.status === 401) { triggerAuthLost(); throw Object.assign(new Error('сессия истекла'), { fatal: true }); }
+        if (e.status === 401) { triggerAuthLost(); throw Object.assign(new Error(t('session expired')), { fatal: true }); }
         if (e.status === 409 && e.data && typeof e.data.offset === 'number') { offset = e.data.offset; continue; }
         const transient = e.retry || (e.status >= 500 && e.status !== 507);
         if (transient && retries < 6) {
           retries++;
-          setStatus(job, `Проблема со связью, повтор ${retries}/6…`, 'warn');
+          setStatus(job, t('Connection problem, retry {0}/6…', retries), 'warn');
           await sleep(1000 * 2 ** (retries - 1));
           continue;
         }
@@ -176,7 +177,7 @@ export function createUploader({ onFileDone, toast }) {
     job.status = 'done';
     job.ui.bar.firstChild.style.setProperty('width', '100%');
     setStatus(job, `${humanSize(job.file.size)} · ${fmtDuration((performance.now() - t0) / 1000)}` +
-      (d.data.renamed ? ` · сохранён как «${d.data.name}»` : ''), d.data.renamed ? 'done renamed' : 'done');
+      (d.data.renamed ? t(' · saved as “{0}”', d.data.name) : ''), d.data.renamed ? 'done renamed' : 'done');
     finishButton(job, true);
     onFileDone(job);
   }
@@ -194,7 +195,7 @@ export function createUploader({ onFileDone, toast }) {
         setStatus(job, e.message, 'error');
         finishButton(job, false);
         if (e.fatal) {
-          jobs.filter((j) => j.status === 'queued').forEach((j) => { j.status = 'cancelled'; setStatus(j, 'Пропущено', 'muted'); finishButton(j, false); });
+          jobs.filter((j) => j.status === 'queued').forEach((j) => { j.status = 'cancelled'; setStatus(j, t('Skipped'), 'muted'); finishButton(j, false); });
           toast(e.message, 'err');
         }
       }
@@ -203,12 +204,12 @@ export function createUploader({ onFileDone, toast }) {
     running = false;
     updateTitle();
     const failed = jobs.filter((j) => j.status === 'error').length;
-    if (!failed && jobs.some((j) => j.status === 'done')) toast('Загрузка завершена');
+    if (!failed && jobs.some((j) => j.status === 'done')) toast(t('Upload complete'));
   }
 
   function add(items, dest, destLabel) {
     const hidden = items.filter((it) => it.rel.split('/').some((p) => p.startsWith('.')));
-    if (hidden.length) toast(`Пропущено скрытых файлов (имя начинается с точки): ${hidden.length}`);
+    if (hidden.length) toast(t('Skipped {0} (name starts with “.”)', tp(hidden.length, 'hidden')));
     const fresh = items.filter((it) => !hidden.includes(it));
     if (!fresh.length) return;
     // убрать из панели завершённые прошлые загрузки

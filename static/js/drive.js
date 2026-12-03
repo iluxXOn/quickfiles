@@ -1,18 +1,19 @@
 // Файловый менеджер в духе Google Drive: папки, загрузка, ссылки, пользователи.
 import {
   h, api, errText, qs, dlUrl, humanSize, fmtDate, fmtDateTime, fmtIn, kindOf, previewKind,
-  copyText, plural, THEMES, applyTheme, getTheme, AuthLost,
+  copyText, THEMES, applyTheme, getTheme, AuthLost,
 } from './util.js';
+import { t, tp, tn, quote, lang, setLang, LANGS } from './i18n.js';
 import { icon } from './icons.js';
 import { createUploader, collectDropped } from './upload.js';
 
 const coarse = window.matchMedia('(pointer: coarse)').matches;
 const PERMS = [
-  ['r', 'Скачивание', 'смотреть и скачивать файлы'],
-  ['w', 'Загрузка', 'загружать файлы и создавать папки'],
-  ['d', 'Удаление', 'удалять, переименовывать, перемещать'],
-  ['s', 'Ссылки', 'создавать публичные ссылки на скачивание'],
-  ['a', 'Админ', 'всё + управление пользователями'],
+  ['r', t('Download'), t('view and download files')],
+  ['w', t('Upload'), t('upload files and create folders')],
+  ['d', t('Delete'), t('delete, rename and move')],
+  ['s', t('Share'), t('create public download links')],
+  ['a', t('Admin'), t('everything + manage users')],
 ];
 
 const D = {
@@ -64,7 +65,7 @@ export function startDrive(me, cbs) {
   buildShell();
   document.getElementById('app').hidden = false;
   document.body.classList.add('in-app');
-  const on = (t, ev, fn, o = {}) => t.addEventListener(ev, fn, { ...o, signal: ctl.signal });
+  const on = (target, ev, fn, o = {}) => target.addEventListener(ev, fn, { ...o, signal: ctl.signal });
   on(window, 'hashchange', route);
   on(document, 'keydown', onKey);
   on(window, 'dragenter', onDragEnter);
@@ -96,26 +97,31 @@ export function stopDrive() {
 // ================================================================= shell
 function buildShell() {
   const search = h('input', {
-    type: 'search', placeholder: 'Поиск файлов', 'aria-label': 'Поиск файлов', autocomplete: 'off', spellcheck: 'false',
+    type: 'search', placeholder: t('Search files'), 'aria-label': t('Search files'), autocomplete: 'off', spellcheck: 'false',
     oninput: onSearchInput,
     onkeydown: (e) => { if (e.key === 'Escape') { search.value = ''; onSearchInput(); search.blur(); } },
   });
   const top = h('header', { class: 'top' },
-    h('button', { class: 'icon-btn only-mobile', type: 'button', 'aria-label': 'Меню', onclick: () => refs.app.classList.toggle('drawer-open') }, icon('menu')),
+    h('button', { class: 'icon-btn only-mobile', type: 'button', 'aria-label': t('Menu'), onclick: () => refs.app.classList.toggle('drawer-open') }, icon('menu')),
     h('a', { class: 'brand', href: '#/f/' }, h('span', { class: 'brand-mark', text: '>_' }), h('span', { class: 'brand-name', text: D.host }), h('span', { class: 'brand-cursor' })),
     h('label', { class: 'search' }, icon('search'), search),
+    h('button', {
+      class: 'lang-btn hide-sm', type: 'button', title: LANGS.find(([c]) => c !== lang)[1],
+      'aria-label': `${t('Language')}: ${lang.toUpperCase()}`,
+      onclick: () => setLang(LANGS.find(([c]) => c !== lang)[0]),
+    }, icon('globe'), lang.toUpperCase()),
     h('button', { class: 'user-btn', type: 'button', onclick: (e) => openAccountMenu(e.currentTarget) },
       h('span', { class: 'avatar', text: D.user.slice(0, 1).toUpperCase() }),
       h('span', { class: 'user-name', text: D.user }), icon('chevron-down')));
 
   const navItem = (view, ic, text, href) => h('a', { class: 'nav-item', href, 'data-view': view }, icon(ic), h('span', { text }));
   const nav = h('nav', { class: 'nav' },
-    navItem('files', 'drive', 'Мои файлы', '#/f/'),
-    can('s') ? navItem('links', 'link', 'Ссылки', '#/links') : null,
-    isAdmin() ? navItem('users', 'users', 'Пользователи', '#/users') : null);
+    navItem('files', 'drive', t('My files'), '#/f/'),
+    can('s') ? navItem('links', 'link', t('Shared links'), '#/links') : null,
+    isAdmin() ? navItem('users', 'users', t('Users'), '#/users') : null);
   const storage = h('div', { class: 'storage' });
   const side = h('aside', { class: 'side' },
-    can('w') ? h('button', { class: 'new-btn', type: 'button', onclick: (e) => openNewMenu(e.currentTarget) }, icon('plus'), h('span', { text: 'Создать' })) : null,
+    can('w') ? h('button', { class: 'new-btn', type: 'button', onclick: (e) => openNewMenu(e.currentTarget) }, icon('plus'), h('span', { text: t('New') })) : null,
     nav, h('div', { class: 'side-fill' }), storage);
 
   const bar = h('div', { class: 'bar' });
@@ -135,7 +141,7 @@ function buildShell() {
   refs.toasts = toasts;
   const uploader = createUploader({ toast, onFileDone: onUploadDone });
   const drop = h('div', { class: 'drop', hidden: true }, h('div', { class: 'drop-box' }, icon('upload'), h('div', { class: 'drop-text' })));
-  const fab = can('w') ? h('button', { class: 'fab only-mobile', type: 'button', 'aria-label': 'Создать', onclick: (e) => openNewMenu(e.currentTarget, true) }, icon('plus')) : null;
+  const fab = can('w') ? h('button', { class: 'fab only-mobile', type: 'button', 'aria-label': t('New'), onclick: (e) => openNewMenu(e.currentTarget, true) }, icon('plus')) : null;
   const scrim = h('div', { class: 'scrim', onclick: () => refs.app.classList.remove('drawer-open') });
 
   const app = document.getElementById('app');
@@ -157,9 +163,9 @@ async function loadStorage() {
     const { total, used } = r.data;
     const pct = total ? Math.min(100, (used / total) * 100) : 0;
     fill(refs.storage, 
-      h('div', { class: 'storage-label' }, icon('drive'), h('span', { text: 'Хранилище' })),
+      h('div', { class: 'storage-label' }, icon('drive'), h('span', { text: t('Storage') })),
       h('div', { class: 'meter' + (pct > 90 ? ' full' : '') }, h('div', { class: 'meter-fill', style: { width: `${pct.toFixed(1)}%` } })),
-      h('div', { class: 'storage-text', text: `Занято ${humanSize(used)} из ${humanSize(total)}` }));
+      h('div', { class: 'storage-text', text: t('{0} of {1} used', humanSize(used), humanSize(total)) }));
   } catch { /* ignore */ }
 }
 
@@ -220,7 +226,7 @@ async function loadDir() {
   if (token !== D.loadToken) return;
   if (!r.ok) {
     if (D.cwd.length) { toast(`${pathLabel(D.cwd)}: ${errText(r)}`, 'err'); go('#/f/'); return; }
-    fill(refs.content, empty('folder', 'Не удалось открыть файлы', errText(r)));
+    fill(refs.content, empty('folder', t('Cannot open your files'), errText(r)));
     return;
   }
   if (r.data.kind !== 'dir') { go(folderHash(D.cwd.slice(0, -1))); return; }
@@ -237,10 +243,10 @@ async function loadSearch() {
   renderBar();
   const [r] = await Promise.all([api(`/api/walk?path=&q=${encodeURIComponent(D.query)}`), loadShares()]);
   if (token !== D.loadToken) return;
-  if (!r.ok) { fill(refs.content, empty('search', 'Поиск не удался', errText(r))); return; }
+  if (!r.ok) { fill(refs.content, empty('search', t('Search failed'), errText(r))); return; }
   D.entries = r.data.entries.map((e) => ({ ...e, segs: e.path.split('/') }));
   D.truncated = r.data.truncated;
-  document.title = `Поиск: ${D.query} — ${D.host}`;
+  document.title = t('Search: {0} — {1}', D.query, D.host);
   renderBar();
   renderEntries();
 }
@@ -256,7 +262,7 @@ function onUploadDone(job) {
 }
 
 // ============================================================ rendering
-const loading = () => h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Загрузка…');
+const loading = () => h('div', { class: 'loading' }, h('span', { class: 'spinner' }), t('Loading…'));
 function empty(ic, title, text, ...extra) {
   return h('div', { class: 'empty' }, icon(ic, 'empty-ic'), h('div', { class: 'empty-title', text: title }),
     text ? h('div', { class: 'empty-text', text }) : null, ...extra);
@@ -280,16 +286,16 @@ function renderEntries() {
   const c = refs.content;
   if (!list.length) {
     if (D.view === 'search') {
-      fill(c, empty('search', `По запросу «${D.query}» ничего не найдено`, 'Попробуйте другую часть имени.'));
+      fill(c, empty('search', t('Nothing found for “{0}”', D.query), t('Try another part of the name.')));
     } else {
-      fill(c, empty('folder', 'Папка пуста',
-        can('w') ? (coarse ? 'Нажмите +, чтобы загрузить файлы.' : 'Перетащите файлы сюда или нажмите «Загрузить».') : 'Здесь пока нет файлов.',
-        can('w') ? h('button', { class: 'btn primary', type: 'button', onclick: () => pickFiles(false) }, icon('upload'), 'Загрузить файлы') : null));
+      fill(c, empty('folder', t('This folder is empty'),
+        can('w') ? (coarse ? t('Tap + to upload files.') : t('Drop files here or use the Upload button.')) : t('No files here yet.'),
+        can('w') ? h('button', { class: 'btn primary', type: 'button', onclick: () => pickFiles(false) }, icon('upload'), t('Upload files')) : null));
     }
     return;
   }
   const view = D.layout === 'grid' ? gridView(list) : listView(list);
-  fill(c, view, D.truncated && D.view === 'search' ? h('div', { class: 'note', text: 'Слишком много результатов — уточните запрос.' }) : null);
+  fill(c, view, D.truncated && D.view === 'search' ? h('div', { class: 'note', text: t('Too many results — refine the search.') }) : null);
 }
 
 function sortHead(label, key, cls) {
@@ -308,10 +314,10 @@ function listView(list) {
   const all = list.length && list.every((e) => D.selected.has(keyOf(e)));
   const head = h('div', { class: 'row head' },
     h('span', { class: 'c-check' }, h('input', {
-      type: 'checkbox', checked: all, 'aria-label': 'Выбрать все',
+      type: 'checkbox', checked: all, 'aria-label': t('Select all'),
       onclick: () => { if (all) clearSelection(); else { D.selected = new Set(list.map(keyOf)); updateSelection(); } },
     })),
-    sortHead('Имя', 'name', 'c-name'), sortHead('Размер', 'size', 'c-size'), sortHead('Изменён', 'mtime', 'c-date'),
+    sortHead(t('Name'), 'name', 'c-name'), sortHead(t('Size'), 'size', 'c-size'), sortHead(t('Modified'), 'mtime', 'c-date'),
     h('span', { class: 'c-act' }));
   return h('div', { class: 'list', role: 'grid' }, head, list.map(rowView));
 }
@@ -324,8 +330,8 @@ function nameCell(e) {
     h('span', { class: 'nm-wrap' },
       h('span', { class: 'nm', text: e.name, title: e.name }),
       inSearch ? h('span', { class: 'in-path', text: pathLabel(e.segs.slice(0, -1)) }) : null,
-      h('span', { class: 'meta-m', text: `${e.type === 'dir' ? 'Папка' : humanSize(e.size)} · ${fmtDate(e.mtime)}` })),
-    D.sharedPaths.has(keyOf(e)) ? h('span', { class: 'shared-mark', title: 'Есть публичная ссылка' }, icon('link')) : null);
+      h('span', { class: 'meta-m', text: `${e.type === 'dir' ? t('Folder') : humanSize(e.size)} · ${fmtDate(e.mtime)}` })),
+    D.sharedPaths.has(keyOf(e)) ? h('span', { class: 'shared-mark', title: t('Has a public link') }, icon('link')) : null);
 }
 
 function rowView(e) {
@@ -333,16 +339,16 @@ function rowView(e) {
   const sel = D.selected.has(key);
   const quick = [];
   if (!coarse) {
-    if (can('r')) quick.push(h('button', { class: 'icon-btn sm', type: 'button', title: e.type === 'dir' ? 'Скачать .zip' : 'Скачать', onclick: () => downloadEntries([e]) }, icon('download')));
-    if (can('s') && can('r')) quick.push(h('button', { class: 'icon-btn sm', type: 'button', title: 'Поделиться ссылкой', onclick: () => safe(shareDialog)(e) }, icon('link')));
+    if (can('r')) quick.push(h('button', { class: 'icon-btn sm', type: 'button', title: e.type === 'dir' ? t('Download as .zip') : t('Download'), onclick: () => downloadEntries([e]) }, icon('download')));
+    if (can('s') && can('r')) quick.push(h('button', { class: 'icon-btn sm', type: 'button', title: t('Share link'), onclick: () => safe(shareDialog)(e) }, icon('link')));
   }
   quick.push(h('button', {
-    class: 'icon-btn sm', type: 'button', title: 'Ещё',
+    class: 'icon-btn sm', type: 'button', title: t('More actions'),
     onclick: (ev) => { ev.stopPropagation(); if (!D.selected.has(key)) selectOnly(key); openMenu(actionItems(selectedEntries()), ev.currentTarget); },
   }, icon('more')));
   const row = h('div', { class: `row${sel ? ' sel' : ''}`, 'data-key': key, role: 'row' },
     h('span', { class: 'c-check' }, h('input', {
-      type: 'checkbox', checked: sel, 'aria-label': `Выбрать ${e.name}`,
+      type: 'checkbox', checked: sel, 'aria-label': t('Select {0}', e.name),
       onclick: (ev) => { ev.stopPropagation(); toggle(key); },
     })),
     nameCell(e),
@@ -364,9 +370,9 @@ function gridView(list) {
       h('div', { class: 'thumb' }, thumb),
       h('div', { class: 'card-name' }, icon(kind, 'k-' + kind), h('span', { class: 'nm', text: e.name, title: e.name }),
         D.sharedPaths.has(key) ? h('span', { class: 'shared-mark' }, icon('link')) : null),
-      h('div', { class: 'card-meta', text: e.type === 'dir' ? 'Папка' : `${humanSize(e.size)} · ${fmtDate(e.mtime)}` }),
+      h('div', { class: 'card-meta', text: e.type === 'dir' ? t('Folder') : `${humanSize(e.size)} · ${fmtDate(e.mtime)}` }),
       h('button', {
-        class: 'icon-btn sm card-more', type: 'button', title: 'Ещё',
+        class: 'icon-btn sm card-more', type: 'button', title: t('More actions'),
         onclick: (ev) => { ev.stopPropagation(); if (!D.selected.has(key)) selectOnly(key); openMenu(actionItems(selectedEntries()), ev.currentTarget); },
       }, icon('more')));
     bindItem(card, e);
@@ -434,18 +440,18 @@ function renderBar() {
     bar.className = 'bar selecting';
     const one = sel.length === 1 ? sel[0] : null;
     fill(bar, 
-      iconBtn('close', 'Снять выделение', clearSelection),
-      h('span', { class: 'sel-count', text: `Выбрано: ${sel.length}` }),
+      iconBtn('close', t('Clear selection'), clearSelection),
+      h('span', { class: 'sel-count', text: t('{0} selected', sel.length) }),
       h('div', { class: 'bar-actions' },
-        can('r') ? btn('download', 'Скачать', () => downloadEntries(sel)) : null,
-        one && can('s') && can('r') ? btn('link', 'Ссылка', () => safe(shareDialog)(one)) : null,
-        one && can('d') ? btn('edit', 'Переименовать', () => safe(renameEntry)(one)) : null,
-        can('d') ? btn('move', 'Переместить', () => safe(moveEntries)(sel)) : null,
-        can('d') ? btn('trash', 'Удалить', () => safe(deleteEntries)(sel), 'danger') : null));
+        can('r') ? btn('download', t('Download'), () => downloadEntries(sel)) : null,
+        one && can('s') && can('r') ? btn('link', t('Share'), () => safe(shareDialog)(one)) : null,
+        one && can('d') ? btn('edit', t('Rename'), () => safe(renameEntry)(one)) : null,
+        can('d') ? btn('move', t('Move'), () => safe(moveEntries)(sel)) : null,
+        can('d') ? btn('trash', t('Delete'), () => safe(deleteEntries)(sel), 'danger') : null));
     return;
   }
   bar.className = 'bar';
-  const layoutBtn = iconBtn(D.layout === 'grid' ? 'list' : 'grid', D.layout === 'grid' ? 'Списком' : 'Плиткой', () => {
+  const layoutBtn = iconBtn(D.layout === 'grid' ? 'list' : 'grid', D.layout === 'grid' ? t('List view') : t('Grid view'), () => {
     D.layout = D.layout === 'grid' ? 'list' : 'grid';
     store.set('layout', D.layout);
     renderBar();
@@ -453,7 +459,7 @@ function renderBar() {
   });
   if (D.view === 'search') {
     fill(bar, 
-      h('div', { class: 'bar-title' }, icon('search'), h('span', { text: `Результаты по «${D.query}»` })),
+      h('div', { class: 'bar-title' }, icon('search'), h('span', { text: t('Results for “{0}”', D.query) })),
       h('div', { class: 'bar-actions' }, layoutBtn));
     return;
   }
@@ -463,13 +469,13 @@ function renderBar() {
     D.cwd.map((s, i) => [h('span', { class: 'p-path', text: '/' }), h('a', { class: 'p-path', href: folderHash(D.cwd.slice(0, i + 1)), text: s })]),
     h('span', { class: 'p-sign', text: isAdmin() ? '#' : '$' }), h('span', { class: 'cursor' }));
   fill(bar, 
-    D.cwd.length ? iconBtn('arrow-up', 'На уровень выше', () => go(folderHash(D.cwd.slice(0, -1)))) : null,
+    D.cwd.length ? iconBtn('arrow-up', t('Up one folder'), () => go(folderHash(D.cwd.slice(0, -1)))) : null,
     crumb,
     h('div', { class: 'bar-actions' },
-      can('w') ? btn('folder-plus', 'Новая папка', () => safe(newFolder)(), 'hide-sm') : null,
-      can('w') ? btn('upload', 'Загрузить', (e) => openMenu(uploadItems(), e.currentTarget), 'primary hide-sm') : null,
+      can('w') ? btn('folder-plus', t('New folder'), () => safe(newFolder)(), 'hide-sm') : null,
+      can('w') ? btn('upload', t('Upload'), (e) => openMenu(uploadItems(), e.currentTarget), 'primary hide-sm') : null,
       layoutBtn,
-      iconBtn('refresh', 'Обновить', refresh, 'hide-sm')));
+      iconBtn('refresh', t('Refresh'), refresh, 'hide-sm')));
 }
 
 // ================================================================ menus
@@ -516,13 +522,13 @@ function openMenu(items, anchor) {
 
 function uploadItems() {
   return [
-    { icon: 'upload', label: 'Загрузить файлы', run: () => pickFiles(false) },
-    { icon: 'folder-up', label: 'Загрузить папку', run: () => pickFiles(true) },
+    { icon: 'upload', label: t('Upload files'), run: () => pickFiles(false) },
+    { icon: 'folder-up', label: t('Upload folder'), run: () => pickFiles(true) },
   ];
 }
 function newItems() {
   return [
-    { icon: 'folder-plus', label: 'Новая папка', run: safe(newFolder) },
+    { icon: 'folder-plus', label: t('New folder'), run: safe(newFolder) },
     '-',
     ...uploadItems(),
   ];
@@ -536,40 +542,42 @@ function actionItems(sel) {
   const one = sel.length === 1 ? sel[0] : null;
   const pk = one && one.type !== 'dir' ? previewKind(one.name) : null;
   return [
-    one && one.type === 'dir' ? { icon: 'folder', label: 'Открыть', run: () => openEntry(one) } : null,
-    pk && can('r') ? { icon: 'eye', label: 'Просмотр', run: () => openPreview(one) } : null,
-    can('r') ? { icon: 'download', label: one && one.type !== 'dir' ? 'Скачать' : 'Скачать .zip', run: () => downloadEntries(sel) } : null,
-    one && can('s') && can('r') ? { icon: 'link', label: 'Поделиться ссылкой…', run: safe(() => shareDialog(one)) } : null,
-    D.view === 'search' && one ? { icon: 'folder', label: 'Показать в папке', run: () => go(folderHash(one.segs.slice(0, -1))) } : null,
+    one && one.type === 'dir' ? { icon: 'folder', label: t('Open'), run: () => openEntry(one) } : null,
+    pk && can('r') ? { icon: 'eye', label: t('Preview'), run: () => openPreview(one) } : null,
+    can('r') ? { icon: 'download', label: one && one.type !== 'dir' ? t('Download') : t('Download as .zip'), run: () => downloadEntries(sel) } : null,
+    one && can('s') && can('r') ? { icon: 'link', label: t('Share link…'), run: safe(() => shareDialog(one)) } : null,
+    D.view === 'search' && one ? { icon: 'folder', label: t('Show in folder'), run: () => go(folderHash(one.segs.slice(0, -1))) } : null,
     can('d') ? '-' : null,
-    one && can('d') ? { icon: 'edit', label: 'Переименовать…', hint: coarse ? '' : 'F2', run: safe(() => renameEntry(one)) } : null,
-    can('d') ? { icon: 'move', label: 'Переместить…', run: safe(() => moveEntries(sel)) } : null,
-    can('d') ? { icon: 'trash', label: 'Удалить', hint: coarse ? '' : 'Del', danger: true, run: safe(() => deleteEntries(sel)) } : null,
+    one && can('d') ? { icon: 'edit', label: t('Rename…'), hint: coarse ? '' : 'F2', run: safe(() => renameEntry(one)) } : null,
+    can('d') ? { icon: 'move', label: t('Move to…'), run: safe(() => moveEntries(sel)) } : null,
+    can('d') ? { icon: 'trash', label: t('Delete'), hint: coarse ? '' : 'Del', danger: true, run: safe(() => deleteEntries(sel)) } : null,
   ];
 }
 
 function openAccountMenu(anchor) {
   const theme = getTheme();
   openMenu([
-    { header: [h('b', { text: D.user }), h('span', { class: 'muted', text: isAdmin() ? 'администратор' : permWords(D.perms) }), D.home ? h('span', { class: 'muted', text: `папка /${D.home}` }) : null] },
+    { header: [h('b', { text: D.user }), h('span', { class: 'muted', text: isAdmin() ? t('administrator') : permWords(D.perms) }), D.home ? h('span', { class: 'muted', text: t('folder /{0}', D.home) }) : null] },
     '-',
-    { icon: 'key', label: 'Сменить пароль', run: safe(changeOwnPassword) },
-    { icon: 'send', label: 'Telegram-бот', run: safe(telegramDialog) },
-    ...THEMES.map((t) => ({ icon: t === theme ? 'check' : 'palette', checked: t === theme, label: `Тема: ${THEME_NAMES[t] || t}`, run: () => applyTheme(t) })),
+    { icon: 'key', label: t('Change password'), run: safe(changeOwnPassword) },
+    { icon: 'send', label: t('Telegram bot'), run: safe(telegramDialog) },
+    ...THEMES.map((th) => ({ icon: th === theme ? 'check' : 'palette', checked: th === theme, label: t('Theme: {0}', THEME_NAMES[th] || th), run: () => applyTheme(th) })),
     '-',
-    { icon: 'logout', label: 'Выйти', run: safe(logout) },
+    ...LANGS.map(([code, name]) => ({ icon: code === lang ? 'check' : 'globe', checked: code === lang, label: name, run: () => { if (code !== lang) setLang(code); } })),
+    '-',
+    { icon: 'logout', label: t('Log out'), run: safe(logout) },
   ], anchor);
 }
 
-const THEME_NAMES = { default: 'обычная', matrix: 'матрица', amber: 'янтарь' };
-const permWords = (p) => PERMS.filter(([c]) => p.includes(c) && c !== 'a').map(([, n]) => n.toLowerCase()).join(', ') || 'нет доступа';
+const THEME_NAMES = { default: t('classic'), matrix: t('matrix'), amber: t('amber') };
+const permWords = (p) => PERMS.filter(([c]) => p.includes(c) && c !== 'a').map(([, n]) => n.toLowerCase()).join(', ') || t('no access');
 
 // =============================================================== toasts
 function toast(text, kind = '') {
-  const t = h('div', { class: `toast ${kind}`.trim(), role: kind === 'err' ? 'alert' : 'status' }, icon(kind === 'err' ? 'close' : 'check'), h('span', { text }));
-  refs.toasts.append(t);
-  setTimeout(() => t.classList.add('out'), kind === 'err' ? 5000 : 2800);
-  setTimeout(() => t.remove(), kind === 'err' ? 5400 : 3200);
+  const el = h('div', { class: `toast ${kind}`.trim(), role: kind === 'err' ? 'alert' : 'status' }, icon(kind === 'err' ? 'close' : 'check'), h('span', { text }));
+  refs.toasts.append(el);
+  setTimeout(() => el.classList.add('out'), kind === 'err' ? 5000 : 2800);
+  setTimeout(() => el.remove(), kind === 'err' ? 5400 : 3200);
 }
 
 // ============================================================== dialogs
@@ -597,7 +605,7 @@ function dialog({ title, body, actions = [], wide = false, onClose }) {
     class: `modal${wide ? ' wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': title,
     onsubmit: (e) => { e.preventDefault(); if (submitAction) submitAction.run(close); },
   },
-  h('div', { class: 'modal-head' }, h('h2', { text: title }), h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Закрыть', onclick: () => close(null) }, icon('close'))),
+  h('div', { class: 'modal-head' }, h('h2', { text: title }), h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': t('Close'), onclick: () => close(null) }, icon('close'))),
   h('div', { class: 'modal-body' }, body),
   actions.length ? h('div', { class: 'modal-actions' }, actions.map((a) => h('button', {
     class: `btn${a.primary ? ' primary' : ''}${a.danger ? ' danger-solid' : ''}`, type: a.submit ? 'submit' : 'button',
@@ -625,12 +633,12 @@ function promptDialog({ title, label, value = '', ok = 'OK', hint, selectStem = 
     const d = dialog({
       title,
       body: [h('label', { class: 'lbl' }, h('span', { text: label }), inp), hint ? h('div', { class: 'hint', text: hint }) : null, err],
-      actions: [{ label: 'Отмена', value: null }, {
+      actions: [{ label: t('Cancel'), value: null }, {
         label: ok, primary: true, submit: true,
         run: async (close) => {
           if (busy) return;
           const v = inp.value.trim();
-          if (!v) { err.textContent = 'Поле не может быть пустым'; return; }
+          if (!v) { err.textContent = t('This field cannot be empty'); return; }
           if (onSubmit) {
             busy = true;
             const problem = await onSubmit(v).catch((e) => e.message);
@@ -656,7 +664,7 @@ function confirmDialog({ title, text, ok = 'OK', danger = false }) {
     dialog({
       title,
       body: h('p', { class: 'muted', text }),
-      actions: [{ label: 'Отмена', value: false }, { label: ok, primary: !danger, danger, value: true }],
+      actions: [{ label: t('Cancel'), value: false }, { label: ok, primary: !danger, danger, value: true }],
       onClose: (v) => resolve(Boolean(v)),
     });
   });
@@ -671,7 +679,7 @@ function selectField(options, value) {
 // ============================================================== actions
 function openEntry(e) {
   if (e.type === 'dir') { go(folderHash(e.segs)); return; }
-  if (!can('r')) { toast('Ваш аккаунт может загружать файлы, но не скачивать', 'err'); return; }
+  if (!can('r')) { toast(t('Your account can upload, but not download files'), 'err'); return; }
   if (previewKind(e.name)) openPreview(e); else downloadEntries([e]);
 }
 
@@ -686,12 +694,12 @@ function downloadEntries(list) {
   if (!can('r') || !list.length) return;
   if (list.length === 1) {
     triggerDownload(dlUrl(list[0].segs));
-    toast(list[0].type === 'dir' ? `Готовлю ${list[0].name}.zip…` : `Скачивание: ${list[0].name}`);
+    toast(list[0].type === 'dir' ? t('Preparing {0}.zip…', list[0].name) : t('Downloading {0}', list[0].name));
     return;
   }
   const name = D.cwd.length ? D.cwd[D.cwd.length - 1] : D.host;
   triggerDownload('/zip?' + list.map((e) => 'p=' + encodeURIComponent(keyOf(e))).join('&') + '&name=' + encodeURIComponent(name));
-  toast(`Скачиваю ${plural(list.length, 'элемент', 'элемента', 'элементов')} архивом ${name}.zip`);
+  toast(t('Downloading {0} as {1}.zip', tp(list.length, 'item'), name));
 }
 
 function pickFiles(folder) {
@@ -711,37 +719,37 @@ function pickFiles(folder) {
 async function newFolder() {
   const base = [...D.cwd];
   const name = await promptDialog({
-    title: 'Новая папка', label: 'Название папки', value: 'Новая папка', ok: 'Создать',
+    title: t('New folder'), label: t('Folder name'), value: t('New folder'), ok: t('Create'),
     onSubmit: async (v) => {
-      if (v.includes('/')) return 'Имя не может содержать «/»';
+      if (v.includes('/')) return t('Name cannot contain “/”');
       const r = await api('/api/mkdir', { method: 'POST', body: { path: [...base, v].join('/') } });
       return r.ok ? null : errText(r);
     },
   });
-  if (name) { toast(`Папка «${name}» создана`); refresh(); }
+  if (name) { toast(t('Folder “{0}” created', name)); refresh(); }
 }
 
 async function renameEntry(e) {
   const name = await promptDialog({
-    title: 'Переименовать', label: 'Новое имя', value: e.name, ok: 'Переименовать', selectStem: e.type !== 'dir',
+    title: t('Rename'), label: t('New name'), value: e.name, ok: t('Rename'), selectStem: e.type !== 'dir',
     onSubmit: async (v) => {
       if (v === e.name) return null;
-      if (v.includes('/')) return 'Имя не может содержать «/»';
-      if (v.startsWith('.')) return 'Имя не может начинаться с точки';
+      if (v.includes('/')) return t('Name cannot contain “/”');
+      if (v.startsWith('.')) return t('Name cannot start with “.”');
       const r = await api('/api/mv', { method: 'POST', body: { src: keyOf(e), dst: [...e.segs.slice(0, -1), v].join('/'), rename: true } });
       return r.ok ? null : errText(r);
     },
   });
-  if (name && name !== e.name) { toast(`Переименовано в «${name}»`); refresh(); }
+  if (name && name !== e.name) { toast(t('Renamed to “{0}”', name)); refresh(); }
 }
 
 async function deleteEntries(list) {
   const dirs = list.filter((e) => e.type === 'dir').length;
-  const what = list.length === 1 ? `«${list[0].name}»` : plural(list.length, 'элемент', 'элемента', 'элементов');
+  const what = list.length === 1 ? quote(list[0].name) : tp(list.length, 'item');
   const ok = await confirmDialog({
-    title: `Удалить ${what}?`,
-    text: (dirs ? 'Папки удаляются вместе со всем содержимым. ' : '') + 'Это нельзя отменить. Публичные ссылки на эти файлы перестанут работать.',
-    ok: 'Удалить', danger: true,
+    title: t('Delete {0}?', what),
+    text: (dirs ? t('Folders are deleted together with everything inside. ') : '') + t('This cannot be undone. Public links to these files stop working.'),
+    ok: t('Delete'), danger: true,
   });
   if (!ok) return;
   let done = 0;
@@ -749,7 +757,7 @@ async function deleteEntries(list) {
     const r = await api('/api/rm', { method: 'POST', body: { path: keyOf(e), recursive: true } });
     if (r.ok) done++; else toast(`${e.name}: ${errText(r)}`, 'err');
   }
-  if (done) toast(`Удалено: ${done === 1 && list.length === 1 ? what : plural(done, 'элемент', 'элемента', 'элементов')}`);
+  if (done) toast(t('Deleted {0}', done === 1 && list.length === 1 ? what : tp(done, 'item')));
   refresh();
   loadStorage();
 }
@@ -773,15 +781,15 @@ async function moveEntries(list) {
     fill(body, 
       at.length ? h('button', { class: 'pick-item', type: 'button', onclick: () => { at = at.slice(0, -1); load(); } }, icon('arrow-up'), h('span', { text: '..' })) : null,
       folders.length ? folders.map((f) => h('button', { class: 'pick-item', type: 'button', onclick: () => { at = [...at, f.name]; load(); } }, icon('folder', 'k-folder'), h('span', { text: f.name }), icon('chevron', 'muted')))
-        : h('div', { class: 'muted pick-empty', text: 'Здесь нет вложенных папок' }));
+        : h('div', { class: 'muted pick-empty', text: t('No subfolders here') }));
     if (moveBtn) moveBtn.disabled = parents.size === 1 && parents.has(at.join('/'));
   }
 
   const d = dialog({
-    title: `Переместить ${list.length === 1 ? `«${list[0].name}»` : plural(list.length, 'элемент', 'элемента', 'элементов')}`,
+    title: t('Move {0}', list.length === 1 ? quote(list[0].name) : tp(list.length, 'item')),
     body: [crumb, body],
-    actions: [{ label: 'Отмена', value: null }, {
-      label: 'Переместить сюда', primary: true, submit: true,
+    actions: [{ label: t('Cancel'), value: null }, {
+      label: t('Move here'), primary: true, submit: true,
       run: async (close) => {
         let done = 0;
         for (const e of list) {
@@ -789,7 +797,7 @@ async function moveEntries(list) {
           if (r.ok) done++; else toast(`${e.name}: ${errText(r)}`, 'err');
         }
         close(true);
-        if (done) toast(`Перемещено в ${pathLabel(at)}: ${plural(done, 'элемент', 'элемента', 'элементов')}`);
+        if (done) toast(t('Moved {0} to {1}', tp(done, 'item'), pathLabel(at)));
         refresh();
       },
     }],
@@ -804,39 +812,39 @@ function linkBox(url) {
   field.value = url;
   field.addEventListener('focus', () => field.select());
   return h('div', { class: 'link-box' }, field,
-    h('button', { class: 'btn primary', type: 'button', onclick: async () => toast(await copyText(url) ? 'Ссылка скопирована' : 'Не удалось скопировать — выделите текст и скопируйте вручную') }, icon('copy'), 'Копировать'));
+    h('button', { class: 'btn primary', type: 'button', onclick: async () => toast(await copyText(url) ? t('Link copied') : t('Copy failed — select the text and copy it')) }, icon('copy'), t('Copy')));
 }
 
 function shareMeta(s) {
-  const dl = s.max_downloads ? `скачиваний: ${s.downloads} из ${s.max_downloads}` : `скачиваний: ${s.downloads}`;
+  const dl = s.max_downloads ? t('{0} of {1} downloads', s.downloads, s.max_downloads) : tp(s.downloads, 'download');
   const exhausted = s.max_downloads && s.downloads >= s.max_downloads;
   const expired = s.expires && s.expires * 1000 < Date.now();
-  return { text: `${dl} · ${s.expires ? 'истекает ' + fmtIn(s.expires) : 'бессрочная'}`, dead: exhausted || expired };
+  return { text: `${dl} · ${s.expires ? t('expires {0}', fmtIn(s.expires)) : t('never expires')}`, dead: exhausted || expired };
 }
 
 async function shareDialog(entry) {
-  const expSel = selectField([['3600', '1 час'], ['86400', '1 день'], ['604800', '7 дней'], ['2592000', '30 дней'], ['', 'Бессрочно']], store.get('shareExp', '604800'));
-  const maxSel = selectField([['', 'Без ограничений'], ['1', '1 — одноразовая ссылка'], ['5', '5'], ['10', '10'], ['100', '100']], '');
+  const expSel = selectField([['3600', t('1 hour')], ['86400', t('1 day')], ['604800', t('7 days')], ['2592000', t('30 days')], ['', t('Never')]], store.get('shareExp', '604800'));
+  const maxSel = selectField([['', t('Unlimited')], ['1', t('1 — one-time link')], ['5', '5'], ['10', '10'], ['100', '100']], '');
   const created = h('div', { class: 'share-new' });
   const listEl = h('div', { class: 'share-list' });
-  const createBtn = h('button', { class: 'btn primary', type: 'button', onclick: safe(create) }, icon('link'), 'Создать ссылку');
+  const createBtn = h('button', { class: 'btn primary', type: 'button', onclick: safe(create) }, icon('link'), t('Create link'));
 
   dialog({
-    title: `Поделиться «${entry.name}»`,
+    title: t('Share “{0}”', entry.name),
     wide: true,
     body: [
       h('p', { class: 'muted', text: entry.type === 'dir'
-        ? 'Любой, у кого есть ссылка, скачает эту папку архивом .zip — без аккаунта и пароля.'
-        : 'Любой, у кого есть ссылка, скачает этот файл — без аккаунта и пароля.' }),
+        ? t('Anyone with the link can download this folder as a .zip — no account or password needed.')
+        : t('Anyone with the link can download this file — no account or password needed.') }),
       h('div', { class: 'share-form' },
-        h('label', { class: 'lbl' }, h('span', { text: 'Срок действия' }), expSel),
-        h('label', { class: 'lbl' }, h('span', { text: 'Лимит скачиваний' }), maxSel),
+        h('label', { class: 'lbl' }, h('span', { text: t('Link expires') }), expSel),
+        h('label', { class: 'lbl' }, h('span', { text: t('Download limit') }), maxSel),
         createBtn),
       created,
-      h('div', { class: 'sub-title', text: 'Ссылки на этот элемент' }),
+      h('div', { class: 'sub-title', text: t('Links to this item') }),
       listEl,
     ],
-    actions: [{ label: 'Готово', primary: true, value: true }],
+    actions: [{ label: t('Done'), primary: true, value: true }],
     onClose: () => {
       // обновить значки ссылок, только если мы всё ещё на списке файлов
       const isList = () => ['files', 'search'].includes(refs.content.dataset.view) && ['files', 'search'].includes(D.view);
@@ -855,25 +863,25 @@ async function shareDialog(entry) {
     createBtn.disabled = false;
     if (!r.ok) { toast(errText(r), 'err'); return; }
     const url = `${location.origin}/s/${r.data.token}`;
-    fill(created, h('div', { class: 'sub-title ok', text: 'Новая ссылка — отправьте её кому угодно:' }), linkBox(url));
-    toast(await copyText(url) ? 'Ссылка создана и скопирована' : 'Ссылка создана');
+    fill(created, h('div', { class: 'sub-title ok', text: t('New link — send it to anyone:') }), linkBox(url));
+    toast(await copyText(url) ? t('Link created and copied') : t('Link created'));
     await refreshList();
   }
 
   async function refreshList() {
     const r = await api('/api/shares?path=' + qs(entry.segs));
     if (!r.ok) { fill(listEl, h('div', { class: 'field-err', text: errText(r) })); return; }
-    if (!r.data.shares.length) { fill(listEl, h('div', { class: 'muted', text: 'Ссылок пока нет.' })); return; }
+    if (!r.data.shares.length) { fill(listEl, h('div', { class: 'muted', text: t('No links yet.') })); return; }
     fill(listEl, ...r.data.shares.map((s) => {
       const url = `${location.origin}/s/${s.token}`;
       const meta = shareMeta(s);
       return h('div', { class: `share-item${meta.dead ? ' dead' : ''}` },
         h('div', { class: 'share-info' }, h('span', { class: 'mono share-url', text: url }), h('span', { class: 'muted small', text: meta.text })),
-        iconBtn('copy', 'Копировать ссылку', async () => toast(await copyText(url) ? 'Ссылка скопирована' : 'Не удалось скопировать')),
-        iconBtn('trash', 'Отключить ссылку', safe(async () => {
+        iconBtn('copy', t('Copy link'), async () => toast(await copyText(url) ? t('Link copied') : t('Copy failed'))),
+        iconBtn('trash', t('Disable link'), safe(async () => {
           const rr = await api(`/api/shares/${encodeURIComponent(s.token)}`, { method: 'DELETE' });
           if (!rr.ok) { toast(errText(rr), 'err'); return; }
-          toast('Ссылка отключена');
+          toast(t('Link disabled'));
           await refreshList();
         }), 'danger'));
     }));
@@ -887,16 +895,16 @@ function openPreview(entry) {
   const stage = h('div', { class: 'pv-stage' });
   const nameEl = h('span', { class: 'pv-name' });
   const kindEl = h('span');
-  const prev = iconBtn('chevron-left', 'Предыдущий', () => show(i - 1), 'pv-nav pv-prev');
-  const next = iconBtn('chevron', 'Следующий', () => show(i + 1), 'pv-nav pv-next');
+  const prev = iconBtn('chevron-left', t('Previous'), () => show(i - 1), 'pv-nav pv-prev');
+  const next = iconBtn('chevron', t('Next'), () => show(i + 1), 'pv-nav pv-next');
   const close = () => { wrap.remove(); D.preview = null; document.removeEventListener('keydown', onKeyPv, true); };
 
   const wrap = h('div', { class: 'pv', role: 'dialog', 'aria-modal': 'true' },
     h('div', { class: 'pv-top' }, kindEl, nameEl, h('span', { class: 'pv-fill' }),
-      iconBtn('download', 'Скачать', () => downloadEntries([files[i]])),
-      can('s') ? iconBtn('link', 'Поделиться ссылкой', () => { close(); safe(shareDialog)(files[i]); }) : null,
-      iconBtn('external', 'Открыть в новой вкладке', () => window.open(dlUrl(files[i].segs, true), '_blank', 'noopener')),
-      iconBtn('close', 'Закрыть', close)),
+      iconBtn('download', t('Download'), () => downloadEntries([files[i]])),
+      can('s') ? iconBtn('link', t('Share link'), () => { close(); safe(shareDialog)(files[i]); }) : null,
+      iconBtn('external', t('Open in new tab'), () => window.open(dlUrl(files[i].segs, true), '_blank', 'noopener')),
+      iconBtn('close', t('Close'), close)),
     h('div', { class: 'pv-main' }, prev, stage, next));
   function show(idx) {
     if (idx < 0 || idx >= files.length) return;
@@ -914,7 +922,7 @@ function openPreview(entry) {
     else if (pk === 'audio') node = h('div', { class: 'pv-audio' }, icon('audio', 'k-audio huge'), h('audio', { src, controls: true, autoplay: true }));
     else if (pk === 'pdf') node = h('iframe', { src, title: e.name });
     else {
-      node = h('pre', { class: 'pv-text', text: 'Загрузка…' });
+      node = h('pre', { class: 'pv-text', text: t('Loading…') });
       api('/api/cat?path=' + qs(e.segs)).then((r) => { node.textContent = r.ok ? r.data.text : errText(r); }).catch(() => {});
     }
     fill(stage, node);
@@ -934,21 +942,21 @@ function openPreview(entry) {
 // =========================================================== links page
 async function renderLinks() {
   refs.bar.className = 'bar';
-  fill(refs.bar, h('div', { class: 'bar-title' }, icon('link'), h('span', { text: 'Ссылки' })),
-    h('div', { class: 'bar-actions' }, iconBtn('refresh', 'Обновить', () => safe(renderLinks)())));
+  fill(refs.bar, h('div', { class: 'bar-title' }, icon('link'), h('span', { text: t('Shared links') })),
+    h('div', { class: 'bar-actions' }, iconBtn('refresh', t('Refresh'), () => safe(renderLinks)())));
   refs.content.dataset.view = 'links';
   fill(refs.content, loading());
-  document.title = `Ссылки — ${D.host}`;
+  document.title = t('Shared links — {0}', D.host);
   const r = await api('/api/shares');
-  if (!r.ok) { fill(refs.content, empty('link', 'Не удалось загрузить ссылки', errText(r))); return; }
+  if (!r.ok) { fill(refs.content, empty('link', t('Cannot load links'), errText(r))); return; }
   const shares = r.data.shares;
-  const intro = h('p', { class: 'page-intro muted', text: 'По любой из этих ссылок файл скачивается без входа на сайт. Отключите ссылку, чтобы закрыть доступ.' });
+  const intro = h('p', { class: 'page-intro muted', text: t('Anyone with one of these links can download the file without logging in. Disable a link to revoke access.') });
   if (!shares.length) {
-    fill(refs.content, intro, empty('link', 'Ссылок пока нет', 'Выберите файл и нажмите «Поделиться ссылкой».'));
+    fill(refs.content, intro, empty('link', t('No shared links yet'), t('Select a file, then choose “Share link”.')));
     return;
   }
-  const head = h('div', { class: 'tbl-row tbl-head' }, h('span', { text: 'Файл' }), h('span', { text: 'Ссылка' }), h('span', { text: 'Скачивания' }),
-    h('span', { text: 'Срок' }), isAdmin() ? h('span', { text: 'Автор' }) : null, h('span'));
+  const head = h('div', { class: 'tbl-row tbl-head' }, h('span', { text: t('File') }), h('span', { text: t('Link') }), h('span', { text: t('Downloads') }),
+    h('span', { text: t('Expires') }), isAdmin() ? h('span', { text: t('Created by') }) : null, h('span'));
   const rows = shares.map((s) => {
     const url = `${location.origin}/s/${s.token}`;
     const kind = kindOf({ name: s.name, type: s.type });
@@ -957,19 +965,19 @@ async function renderLinks() {
     return h('div', { class: `tbl-row${meta.dead ? ' dead' : ''}${isAdmin() ? '' : ' no-owner'}` },
       h('span', { class: 'cell-file' }, icon(kind, 'k-' + kind),
         h('span', { class: 'nm-wrap' }, h('span', { class: 'nm', text: s.name }),
-          folder ? h('a', { class: 'in-path', href: folderHash(folder), text: pathLabel(folder) }) : h('span', { class: 'in-path', text: 'вне вашей папки' }))),
+          folder ? h('a', { class: 'in-path', href: folderHash(folder), text: pathLabel(folder) }) : h('span', { class: 'in-path', text: t('outside your folder') }))),
       h('span', { class: 'mono small share-url', text: `/s/${s.token}` }),
-      h('span', { text: s.max_downloads ? `${s.downloads} из ${s.max_downloads}` : String(s.downloads) }),
-      h('span', { class: meta.dead ? 'c-err' : '', text: s.expires ? `истекает ${fmtIn(s.expires)}` : 'бессрочная', title: s.expires ? fmtDateTime(s.expires) : '' }),
+      h('span', { text: s.max_downloads ? t('{0} of {1}', s.downloads, s.max_downloads) : String(s.downloads) }),
+      h('span', { class: meta.dead ? 'c-err' : '', text: s.expires ? t('expires {0}', fmtIn(s.expires)) : t('never expires'), title: s.expires ? fmtDateTime(s.expires) : '' }),
       isAdmin() ? h('span', { class: 'muted', text: s.owner || '?' }) : null,
       h('span', { class: 'row-actions' },
-        iconBtn('copy', 'Копировать ссылку', async () => toast(await copyText(url) ? 'Ссылка скопирована' : 'Не удалось скопировать')),
-        iconBtn('trash', 'Отключить ссылку', safe(async () => {
-          const ok = await confirmDialog({ title: 'Отключить ссылку?', text: `По ней больше нельзя будет скачать «${s.name}».`, ok: 'Отключить', danger: true });
+        iconBtn('copy', t('Copy link'), async () => toast(await copyText(url) ? t('Link copied') : t('Copy failed'))),
+        iconBtn('trash', t('Disable link'), safe(async () => {
+          const ok = await confirmDialog({ title: t('Disable this link?'), text: t('Nobody will be able to download “{0}” with it anymore.', s.name), ok: t('Disable'), danger: true });
           if (!ok) return;
           const rr = await api(`/api/shares/${encodeURIComponent(s.token)}`, { method: 'DELETE' });
           if (!rr.ok) { toast(errText(rr), 'err'); return; }
-          toast('Ссылка отключена');
+          toast(t('Link disabled'));
           renderLinks();
         }), 'danger')));
   });
@@ -1003,46 +1011,46 @@ function nextPerms(perms, c, on) {
 
 async function renderUsers() {
   refs.bar.className = 'bar';
-  fill(refs.bar, h('div', { class: 'bar-title' }, icon('users'), h('span', { text: 'Пользователи' })),
-    h('div', { class: 'bar-actions' }, btn('plus', 'Добавить', safe(addUserDialog), 'primary')));
+  fill(refs.bar, h('div', { class: 'bar-title' }, icon('users'), h('span', { text: t('Users') })),
+    h('div', { class: 'bar-actions' }, btn('plus', t('Add user'), safe(addUserDialog), 'primary')));
   refs.content.dataset.view = 'users';
   fill(refs.content, loading());
-  document.title = `Пользователи — ${D.host}`;
+  document.title = t('Users — {0}', D.host);
   const r = await api('/api/users');
-  if (!r.ok) { fill(refs.content, empty('users', 'Не удалось загрузить пользователей', errText(r))); return; }
-  const head = h('div', { class: 'tbl-row tbl-head' }, h('span', { text: 'Пользователь' }), h('span', { text: 'Права' }),
-    h('span', { text: 'Папка' }), h('span', { text: 'Последний вход' }), h('span'));
+  if (!r.ok) { fill(refs.content, empty('users', t('Cannot load users'), errText(r))); return; }
+  const head = h('div', { class: 'tbl-row tbl-head' }, h('span', { text: t('User') }), h('span', { text: t('Permissions') }),
+    h('span', { text: t('Folder') }), h('span', { text: t('Last login') }), h('span'));
   const rows = r.data.users.map((u) => {
     const me = u.name === D.user;
     return h('div', { class: 'tbl-row' },
       h('span', { class: 'cell-user' }, h('span', { class: 'avatar', text: u.name.slice(0, 1).toUpperCase() }),
         h('span', { class: 'nm-wrap' }, h('span', { class: 'nm', text: u.name }),
-          me || u.telegram ? h('span', { class: 'in-path' }, me ? 'это вы' : null, me && u.telegram ? ' · ' : null,
-            u.telegram ? h('span', { class: 'tg-mark', title: 'Telegram привязан' }, icon('send'), u.telegram) : null) : null)),
+          me || u.telegram ? h('span', { class: 'in-path' }, me ? t('you') : null, me && u.telegram ? ' · ' : null,
+            u.telegram ? h('span', { class: 'tg-mark', title: t('Telegram linked') }, icon('send'), u.telegram) : null) : null)),
       permChips(u.perms, safe(async (c, on) => {
         const perms = nextPerms(u.perms, c, on);
         const rr = await api(`/api/users/${encodeURIComponent(u.name)}`, { method: 'PATCH', body: { perms } });
         if (!rr.ok) { toast(errText(rr), 'err'); return; }
-        toast(`${u.name}: ${rr.data.user.perms.includes('a') ? 'администратор' : permWords(rr.data.user.perms)}`);
+        toast(`${u.name}: ${rr.data.user.perms.includes('a') ? t('administrator') : permWords(rr.data.user.perms)}`);
         if (me) { D.perms = rr.data.user.perms; }
         renderUsers();
       })),
-      h('button', { class: 'linkish folder-btn', type: 'button', title: 'Сменить папку', onclick: safe(() => folderDialog(u)) },
+      h('button', { class: 'linkish folder-btn', type: 'button', title: t('Change folder'), onclick: safe(() => folderDialog(u)) },
         icon('folder', 'k-folder'), h('span', { text: '/' + u.home })),
-      h('span', { class: 'muted small', text: u.last_login ? `${fmtDateTime(u.last_login)}${u.last_ip ? ' · ' + u.last_ip : ''}` : 'никогда' }),
+      h('span', { class: 'muted small', text: u.last_login ? `${fmtDateTime(u.last_login)}${u.last_ip ? ' · ' + u.last_ip : ''}` : t('never') }),
       h('span', { class: 'row-actions' },
-        iconBtn('key', 'Задать пароль', safe(() => setPasswordDialog(u))),
-        me ? null : iconBtn('trash', 'Удалить пользователя', safe(async () => {
-          const ok = await confirmDialog({ title: `Удалить пользователя «${u.name}»?`, text: 'Его файлы останутся. Его публичные ссылки перестанут работать.', ok: 'Удалить', danger: true });
+        iconBtn('key', t('Set password'), safe(() => setPasswordDialog(u))),
+        me ? null : iconBtn('trash', t('Delete user'), safe(async () => {
+          const ok = await confirmDialog({ title: t('Delete user “{0}”?', u.name), text: t('Their files stay. Their public links stop working.'), ok: t('Delete'), danger: true });
           if (!ok) return;
           const rr = await api(`/api/users/${encodeURIComponent(u.name)}`, { method: 'DELETE' });
           if (!rr.ok) { toast(errText(rr), 'err'); return; }
-          toast(`Пользователь ${u.name} удалён`);
+          toast(t('User {0} deleted', u.name));
           renderUsers();
         }), 'danger')));
   });
   fill(refs.content, 
-    h('p', { class: 'page-intro muted', text: 'Нажмите на право, чтобы включить или выключить его, — изменения применяются сразу. «Папка» ограничивает, что видит пользователь.' }),
+    h('p', { class: 'page-intro muted', text: t('Click a permission to switch it on or off — changes apply immediately. “Folder” limits what the user can see.') }),
     h('div', { class: 'tbl users' }, head, rows));
 }
 
@@ -1055,38 +1063,38 @@ function randomPassword() {
 
 function passwordField() {
   const inp = h('input', { class: 'field mono', type: 'text', autocomplete: 'new-password', spellcheck: 'false', minlength: '8' });
-  return { inp, el: h('div', { class: 'with-btn' }, inp, h('button', { class: 'btn', type: 'button', title: 'Придумать пароль', onclick: () => { inp.value = randomPassword(); inp.focus(); } }, icon('dice'), 'Придумать')) };
+  return { inp, el: h('div', { class: 'with-btn' }, inp, h('button', { class: 'btn', type: 'button', title: t('Generate'), onclick: () => { inp.value = randomPassword(); inp.focus(); } }, icon('dice'), t('Generate'))) };
 }
 
 async function addUserDialog() {
-  const name = h('input', { class: 'field', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'например, anna' });
+  const name = h('input', { class: 'field', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: t('e.g. anna') });
   const pw = passwordField();
-  const folder = h('input', { class: 'field', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '/  (все файлы)' });
+  const folder = h('input', { class: 'field', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: t('/  (all files)') });
   let perms = 'r';
   const chipsSlot = h('div');
   const drawChips = () => fill(chipsSlot, permChips(perms, (c, on) => { perms = nextPerms(perms, c, on); drawChips(); }));
   drawChips();
   const err = h('div', { class: 'field-err', role: 'alert' });
   dialog({
-    title: 'Новый пользователь',
+    title: t('Add user'),
     wide: true,
     body: [
       h('div', { class: 'form-grid' },
-        h('label', { class: 'lbl' }, h('span', { text: 'Логин' }), name),
-        h('label', { class: 'lbl' }, h('span', { text: 'Пароль' }), pw.el)),
-      h('div', { class: 'lbl' }, h('span', { text: 'Права' }), chipsSlot),
+        h('label', { class: 'lbl' }, h('span', { text: t('User name') }), name),
+        h('label', { class: 'lbl' }, h('span', { text: t('Password') }), pw.el)),
+      h('div', { class: 'lbl' }, h('span', { text: t('Permissions') }), chipsSlot),
       h('div', { class: 'perm-help muted small' }, PERMS.map(([, l, d]) => h('div', {}, h('b', { text: l }), ` — ${d}`))),
-      h('label', { class: 'lbl' }, h('span', { text: 'Папка (необязательно)' }), folder,
-        h('span', { class: 'hint', text: 'Пользователь будет видеть только эту папку, например «inbox» или «shared/anna». Если её нет — она будет создана.' })),
+      h('label', { class: 'lbl' }, h('span', { text: t('Folder (optional)') }), folder,
+        h('span', { class: 'hint', text: t('Limit the user to one folder, e.g. “inbox” or “shared/anna”. It is created if missing.') })),
       err,
     ],
-    actions: [{ label: 'Отмена', value: null }, {
-      label: 'Создать', primary: true, submit: true,
+    actions: [{ label: t('Cancel'), value: null }, {
+      label: t('Create user'), primary: true, submit: true,
       run: async (close) => {
         err.textContent = '';
         const body = { name: name.value.trim().toLowerCase(), password: pw.inp.value, perms, home: folder.value.trim() };
-        if (!body.name) { err.textContent = 'Введите логин'; return; }
-        if (body.password.length < 8) { err.textContent = 'Пароль должен быть не короче 8 символов'; return; }
+        if (!body.name) { err.textContent = t('Enter a user name'); return; }
+        if (body.password.length < 8) { err.textContent = t('Password must be at least 8 characters'); return; }
         const r = await api('/api/users', { method: 'POST', body });
         if (!r.ok) { err.textContent = errText(r); return; }
         close(true);
@@ -1098,12 +1106,12 @@ async function addUserDialog() {
 }
 
 function credentialsDialog(user, password) {
-  const text = `${location.origin}\nлогин: ${user}\nпароль: ${password}`;
+  const text = t('{0}\nlogin: {1}\npassword: {2}', location.origin, user, password);
   dialog({
-    title: `Пользователь ${user} создан`,
-    body: [h('p', { class: 'muted', text: 'Отправьте эти данные человеку (пароль больше не будет показан):' }),
+    title: t('User {0} created', user),
+    body: [h('p', { class: 'muted', text: t('Send these details to the person (the password is not shown again):') }),
       h('pre', { class: 'creds', text })],
-    actions: [{ label: 'Копировать', run: async () => toast(await copyText(text) ? 'Скопировано' : 'Не удалось скопировать') }, { label: 'Готово', primary: true, value: true }],
+    actions: [{ label: t('Copy'), run: async () => toast(await copyText(text) ? t('Copied') : t('Copy failed')) }, { label: t('Done'), primary: true, value: true }],
   });
 }
 
@@ -1111,17 +1119,17 @@ async function setPasswordDialog(u) {
   const pw = passwordField();
   const err = h('div', { class: 'field-err', role: 'alert' });
   dialog({
-    title: `Новый пароль для ${u.name}`,
-    body: [h('label', { class: 'lbl' }, h('span', { text: 'Новый пароль' }), pw.el),
-      h('p', { class: 'hint', text: u.name === D.user ? '' : 'Пользователь будет разлогинен на всех устройствах.' }), err],
-    actions: [{ label: 'Отмена', value: null }, {
-      label: 'Задать пароль', primary: true, submit: true,
+    title: t('New password for {0}', u.name),
+    body: [h('label', { class: 'lbl' }, h('span', { text: t('New password') }), pw.el),
+      h('p', { class: 'hint', text: u.name === D.user ? '' : t('The user will be logged out everywhere.') }), err],
+    actions: [{ label: t('Cancel'), value: null }, {
+      label: t('Set password'), primary: true, submit: true,
       run: async (close) => {
-        if (pw.inp.value.length < 8) { err.textContent = 'Не короче 8 символов'; return; }
+        if (pw.inp.value.length < 8) { err.textContent = t('At least 8 characters'); return; }
         const r = await api(`/api/users/${encodeURIComponent(u.name)}`, { method: 'PATCH', body: { password: pw.inp.value } });
         if (!r.ok) { err.textContent = errText(r); return; }
         close(true);
-        if (u.name !== D.user) credentialsDialog(u.name, pw.inp.value); else toast('Пароль изменён');
+        if (u.name !== D.user) credentialsDialog(u.name, pw.inp.value); else toast(t('Password changed'));
       },
     }],
   });
@@ -1129,14 +1137,14 @@ async function setPasswordDialog(u) {
 
 async function folderDialog(u) {
   const v = await promptDialog({
-    title: `Папка для ${u.name}`, label: 'Папка (пусто или «/» — все файлы)', value: '/' + u.home, ok: 'Сохранить',
-    hint: 'Пользователь будет видеть только эту папку. Если её нет — она будет создана.',
+    title: t('Folder for {0}', u.name), label: t('Folder (empty or “/” — all files)'), value: '/' + u.home, ok: t('Save'),
+    hint: t('The user will only see this folder. It is created if missing.'),
     onSubmit: async (val) => {
       const r = await api(`/api/users/${encodeURIComponent(u.name)}`, { method: 'PATCH', body: { home: val } });
       return r.ok ? null : errText(r);
     },
   });
-  if (v != null) { toast(`${u.name}: папка изменена`); renderUsers(); }
+  if (v != null) { toast(t('{0}: folder updated', u.name)); renderUsers(); }
 }
 
 async function changeOwnPassword() {
@@ -1145,19 +1153,19 @@ async function changeOwnPassword() {
   const n2 = h('input', { class: 'field', type: 'password', autocomplete: 'new-password' });
   const err = h('div', { class: 'field-err', role: 'alert' });
   dialog({
-    title: 'Смена пароля',
-    body: [h('label', { class: 'lbl' }, h('span', { text: 'Текущий пароль' }), cur),
-      h('label', { class: 'lbl' }, h('span', { text: 'Новый пароль' }), n1),
-      h('label', { class: 'lbl' }, h('span', { text: 'Повторите новый пароль' }), n2), err],
-    actions: [{ label: 'Отмена', value: null }, {
-      label: 'Сменить', primary: true, submit: true,
+    title: t('Change password'),
+    body: [h('label', { class: 'lbl' }, h('span', { text: t('Current password') }), cur),
+      h('label', { class: 'lbl' }, h('span', { text: t('New password') }), n1),
+      h('label', { class: 'lbl' }, h('span', { text: t('Repeat new password') }), n2), err],
+    actions: [{ label: t('Cancel'), value: null }, {
+      label: t('Change'), primary: true, submit: true,
       run: async (close) => {
-        if (n1.value.length < 8) { err.textContent = 'Не короче 8 символов'; return; }
-        if (n1.value !== n2.value) { err.textContent = 'Пароли не совпадают'; return; }
+        if (n1.value.length < 8) { err.textContent = t('At least 8 characters'); return; }
+        if (n1.value !== n2.value) { err.textContent = t('Passwords do not match'); return; }
         const r = await api('/api/passwd', { method: 'POST', body: { current: cur.value, new: n1.value } });
         if (!r.ok) { err.textContent = errText(r); return; }
         close(true);
-        toast('Пароль изменён');
+        toast(t('Password changed'));
       },
     }],
   });
@@ -1169,51 +1177,53 @@ async function telegramDialog() {
   if (!first.ok) { toast(errText(first), 'err'); return; }
   const body = h('div', { class: 'tg-body' });
   let timer = null;
-  dialog({ title: 'Telegram-бот', body, actions: [{ label: 'Закрыть', value: null }], onClose: () => clearInterval(timer) });
+  dialog({ title: t('Telegram bot'), body, actions: [{ label: t('Close'), value: null }], onClose: () => clearInterval(timer) });
 
-  async function render(t) {
+  async function render(tg) {
     clearInterval(timer);
-    if (!t.bot) {
-      fill(body, h('p', { class: 'muted', text: 'Telegram-бот на этом сервере ещё не настроен. Администратор может включить его, запустив ./install.sh на сервере.' }));
+    if (!tg.bot) {
+      fill(body, h('p', { class: 'muted', text: t('The Telegram bot is not set up on this server yet. The administrator can enable it by running ./install.sh on the server.') }));
       return;
     }
-    const botLink = `https://t.me/${t.bot}`;
-    if (t.linked) {
+    const botLink = `https://t.me/${tg.bot}`;
+    if (tg.linked) {
       fill(body,
-        h('div', { class: 'tg-ok' }, icon('check'), h('span', {}, 'Подключено', t.tg_name ? ` как @${t.tg_name}` : '', ' к ', h('b', { text: `@${t.bot}` }))),
+        h('div', { class: 'tg-ok' }, icon('check'), h('span', {}, tg.tg_name
+          ? tn('Connected as @{0} to {1}', tg.tg_name, h('b', { text: `@${tg.bot}` }))
+          : tn('Connected to {0}', h('b', { text: `@${tg.bot}` })))),
         h('ul', { class: 'tg-help muted' },
-          h('li', {}, 'Отправьте боту любой файл, фото или видео — оно сохранится в ', h('code', { text: `~/${t.upload_dir}` }), '.'),
-          h('li', { text: '/files в боте — папки, скачивание файлов, ссылки для друзей.' }),
-          h('li', { text: 'Напишите часть имени файла, чтобы найти его.' })),
+          h('li', {}, tn('Send any file, photo or video to the bot — it is saved to {0}.', h('code', { text: `~/${tg.upload_dir}` }))),
+          h('li', { text: t('/files in the bot — browse folders, download files, create share links.') }),
+          h('li', { text: t('Type part of a file name to search.') })),
         h('div', { class: 'tg-actions' },
-          h('a', { class: 'btn primary', href: botLink, target: '_blank', rel: 'noopener' }, icon('send'), 'Открыть бота'),
+          h('a', { class: 'btn primary', href: botLink, target: '_blank', rel: 'noopener' }, icon('send'), t('Open the bot')),
           h('button', {
             class: 'btn danger', type: 'button',
             onclick: safe(async () => {
               const r = await api('/api/telegram/link', { method: 'DELETE' });
               if (!r.ok) { toast(errText(r), 'err'); return; }
-              toast('Telegram отвязан');
-              render({ ...t, linked: false, tg_name: null });
+              toast(t('Telegram disconnected'));
+              render({ ...tg, linked: false, tg_name: null });
             }),
-          }, 'Отвязать')));
+          }, t('Disconnect'))));
       return;
     }
     const r = await api('/api/telegram/link', { method: 'POST' });
     if (!r.ok) { fill(body, h('p', { class: 'field-err', text: errText(r) })); return; }
     const cmd = `/start ${r.data.code}`;
     fill(body,
-      h('p', { class: 'muted', text: 'Загружайте файлы, просто отправляя их боту, а смотрите и скачивайте — прямо в Telegram.' }),
+      h('p', { class: 'muted', text: t('Upload files by sending them to the bot, browse and download them right in Telegram.') }),
       h('ol', { class: 'tg-steps' },
-        h('li', {}, 'Нажмите ', h('b', { text: 'Открыть Telegram' }), ' (на телефоне или компьютере).'),
-        h('li', {}, 'В боте нажмите ', h('b', { text: 'Запустить' }), ' (Start) — аккаунт привяжется.')),
-      h('a', { class: 'btn primary tg-open', href: r.data.url, target: '_blank', rel: 'noopener' }, icon('send'), 'Открыть Telegram'),
-      h('div', { class: 'hint' }, 'Или отправьте боту ', h('b', { text: `@${t.bot}` }), ' сообщение:'),
+        h('li', {}, tn('Press {0} (on your phone or computer).', h('b', { text: t('Open Telegram') }))),
+        h('li', {}, tn('In the bot, press {0} — your account gets connected.', h('b', { text: t('Start') })))),
+      h('a', { class: 'btn primary tg-open', href: r.data.url, target: '_blank', rel: 'noopener' }, icon('send'), t('Open Telegram')),
+      h('div', { class: 'hint' }, tn('Or send this message to {0}:', h('b', { text: `@${tg.bot}` }))),
       linkBox(cmd),
-      h('div', { class: 'hint', text: 'Ссылка одноразовая и действует 10 минут. Это окно обновится само, когда бот будет привязан.' }));
+      h('div', { class: 'hint', text: t('The link works once and expires in 10 minutes. This window updates when the bot is connected.') }));
     timer = setInterval(async () => {
       try {
         const s = await api('/api/telegram');
-        if (s.ok && s.data.linked) { toast('Telegram привязан'); render(s.data); }
+        if (s.ok && s.data.linked) { toast(t('Telegram connected')); render(s.data); }
       } catch { clearInterval(timer); }
     }, 3000);
   }
@@ -1221,7 +1231,7 @@ async function telegramDialog() {
 }
 
 async function logout() {
-  if (refs.uploader.busy() && !confirm('Идёт загрузка файлов. Отменить её и выйти?')) return;
+  if (refs.uploader.busy() && !confirm(t('Uploads are in progress. Cancel them and log out?'))) return;
   refs.uploader.cancelAll();
   await api('/api/logout', { method: 'POST' }).catch(() => {});
   history.replaceState(null, '', '#');
@@ -1231,8 +1241,8 @@ async function logout() {
 // ============================================================ keyboard
 function onKey(e) {
   if (D.dialogs || D.preview) return;
-  const t = e.target;
-  const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+  const target = e.target;
+  const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
   if (e.key === 'Escape') { if (D.menu) closeMenu(); else if (D.selected.size) clearSelection(); return; }
   if (typing || D.menu) return;
   if (e.key === '/' ) { e.preventDefault(); refs.search.focus(); return; }
@@ -1257,7 +1267,7 @@ function onDragEnter(e) {
   e.preventDefault();
   dragDepth++;
   if (dropAllowed()) {
-    refs.drop.querySelector('.drop-text').textContent = `Отпустите, чтобы загрузить в ${pathLabel(D.cwd)}`;
+    refs.drop.querySelector('.drop-text').textContent = t('Drop to upload to {0}', pathLabel(D.cwd));
     refs.drop.hidden = false;
   }
 }
@@ -1277,7 +1287,7 @@ function onDrop(e) {
   dragDepth = 0;
   refs.drop.hidden = true;
   if (!dropAllowed()) {
-    if (!can('w')) toast('Ваш аккаунт не может загружать файлы', 'err');
+    if (!can('w')) toast(t('Your account cannot upload files'), 'err');
     return;
   }
   const dest = [...D.cwd];
