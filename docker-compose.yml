@@ -16,9 +16,11 @@ services:
       VAULT_FILES_DIR: /files
       VAULT_DATA_DIR: /data
       VAULT_TRUST_PROXY: "1"
+      VAULT_UPDATE_DIR: /update-status
     volumes:
       - ./files:/files             # ваши файлы
       - ./data:/data               # пользователи и ссылки (SQLite)
+      - ./update-status:/update-status:ro   # кнопка «Обновить»: состояние пишет только root на сервере
     expose:
       - "8000"                     # наружу не публикуется — только через Caddy
     # песочница: файловая система контейнера только для чтения, никаких capabilities

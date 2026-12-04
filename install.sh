@@ -290,6 +290,27 @@ fi
 envset "COMPOSE_PROFILES=$PROFILES"
 [[ -n $PROFILES ]] && ok "Сервисы: сайт, Caddy, $PROFILES" || ok "Сервисы: сайт и Caddy (без бота)"
 
+# ================================================== обновление с сайта --
+step "Кнопка «Обновить» на сайте"
+# Сайт не получает доступа к Docker: он только оставляет файл-запрос в data/, а проверку
+# и обновление делает помощник от root, которого запускает systemd.
+if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
+  warn "systemd не найден — кнопка «Обновить» работать не будет. Обновляйте вручную: git pull && ./install.sh"
+elif [[ $(stat -c %u "$PROJECT_DIR") != 0 ]]; then
+  warn "Папка $PROJECT_DIR принадлежит не root — кнопку «Обновить» не включаю (помощник работает от root)."
+else
+  install -d -m 755 -o root -g root "$PROJECT_DIR/update-status"
+  install -d -m 755 /usr/local/libexec
+  install -m 755 deploy/update_helper.py /usr/local/libexec/quickfiles-update
+  sed "s#/opt/quickfiles#$PROJECT_DIR#g" deploy/quickfiles-update.service > /etc/systemd/system/quickfiles-update.service
+  sed "s#/opt/quickfiles#$PROJECT_DIR#g" deploy/quickfiles-update.path > /etc/systemd/system/quickfiles-update.path
+  systemctl daemon-reload
+  systemctl enable --now quickfiles-update.path >/dev/null 2>&1 || warn "Не удалось включить quickfiles-update.path (см. systemctl status quickfiles-update.path)"
+  python3 /usr/local/libexec/quickfiles-update "$PROJECT_DIR" status >/dev/null 2>&1 || true
+  ok "Администратор может проверить и установить обновление с GitHub: меню аккаунта → Обновить"
+  hint "Обновление ставится только по кнопке, само ничего не обновляется. Журнал: journalctl -u quickfiles-update"
+fi
+
 # ================================================================ запуск --
 step "Запуск"
 info "Собираю и запускаю контейнеры (первый раз — пара минут)…"
@@ -371,6 +392,6 @@ $( [[ $PROFILES == *bot* ]] && printf '  Telegram-бот:    %shttps://t.me/%s%s
   Полезные команды (из ${PROJECT_DIR}):
     docker compose ps                 состояние
     docker compose logs -f            журнал
-    git pull && ./install.sh          обновить
+    git pull && ./install.sh          обновить (или на сайте: меню аккаунта → Обновить)
     python3 vaultctl.py passwd ${ADMIN:-admin}   сбросить пароль
 EOF

@@ -1,0 +1,13 @@
+# Кнопка «Обновить» на сайте: сайт создаёт файл-запрос в data/, systemd запускает
+# quickfiles-update.service от root. ./install.sh ставит этот файл, заменяя /opt/quickfiles
+# на папку проекта.
+[Unit]
+Description=quickfiles: update requests from the admin page
+
+[Path]
+PathExists=/opt/quickfiles/data/update-check
+PathExists=/opt/quickfiles/data/update-run
+Unit=quickfiles-update.service
+
+[Install]
+WantedBy=multi-user.target

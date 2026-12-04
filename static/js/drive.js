@@ -565,6 +565,7 @@ function openAccountMenu(anchor) {
     { icon: 'send', label: t('Telegram bot'), run: safe(telegramDialog) },
     { icon: 'terminal', label: t('Sessions'), run: safe(sessionsDialog) },
     isAdmin() ? { icon: 'shield', label: t('Encryption'), run: safe(encryptionDialog) } : null,
+    isAdmin() ? { icon: 'refresh', label: t('Updates'), run: safe(updateDialog) } : null,
     ...THEMES.map((th) => ({ icon: th === theme ? 'check' : 'palette', checked: th === theme, label: t('Theme: {0}', THEME_NAMES[th] || th), run: () => applyTheme(th) })),
     '-',
     ...LANGS.map(([code, name]) => ({ icon: code === lang ? 'check' : 'globe', checked: code === lang, label: name, run: () => { if (code !== lang) setLang(code); } })),
@@ -1538,6 +1539,131 @@ async function sessionsDialog() {
       }),
     }, t('End all other sessions')) : null;
     if (endOthers) actions.prepend(endOthers);
+  }
+  await load();
+}
+
+// ================================================================ update
+// Кнопка «Обновить с GitHub». Сайт только оставляет запрос, а проверяет и обновляет
+// помощник на сервере (deploy/update_helper.py). Во время обновления сайт перезапускается.
+const UPDATE_ERRORS = {
+  fetch_failed: 'Could not reach GitHub. Check the internet connection of the server (and the deploy key, if the repository is private).',
+  no_upstream: 'The copy on the server is not linked to a GitHub branch.',
+  diverged: 'The server has its own commits that are not on GitHub. Update it by hand on the server.',
+  local_changes: 'Project files were changed on the server by hand. Undo the changes (git status) or update by hand.',
+  pull_failed: 'Could not download the new version.',
+  build_failed: 'The new version was downloaded, but the build failed. The site keeps running the previous version. Details are in the log.',
+  unsafe_owner: 'The project folder on the server must belong to root. Updating from the site works with the Docker installation.',
+  internal: 'The update helper failed. Details are in the log.',
+};
+
+async function updateDialog() {
+  const body = h('div', { class: 'enc-body upd-body' });
+  let timer = null;
+  let closed = false;
+  let restarting = false;
+  let sawUpdating = false;
+  dialog({
+    title: t('Updates'), wide: true, autofocus: false, body,
+    actions: [{ label: t('Close'), value: null }],
+    onClose: () => { closed = true; clearTimeout(timer); },
+  });
+  const again = (ms = 2000) => { clearTimeout(timer); if (!closed) timer = setTimeout(load, ms); };
+
+  async function request(action) {
+    const r = await api(`/api/update/${action}`, { method: 'POST' });
+    if (!r.ok) { toast(errText(r), 'err'); return; }
+    load();
+  }
+
+  async function load() {
+    let r = null;
+    try { r = await api('/api/update'); } catch (e) { if (e instanceof AuthLost) return; }
+    if (closed) return;
+    if (!r || r.status === 502 || r.status === 503 || r.status === 504) {
+      // сайт перезапускается после обновления — ждём, пока он вернётся
+      if (sawUpdating || restarting) {
+        restarting = true;
+        fill(body, h('div', { class: 'enc-status' }, icon('refresh', 'spin'), h('span', { text: t('Restarting the site… This page will update when it is back.') })));
+        again(3000);
+      } else {
+        fill(body, h('p', { class: 'field-err', text: r ? errText(r) : t('Connection to the server was lost') }));
+      }
+      return;
+    }
+    if (!r.ok) { fill(body, h('p', { class: 'field-err', text: errText(r) })); return; }
+    render(r.data);
+  }
+
+  function render(data) {
+    if (!data.available) {
+      fill(body,
+        h('p', { class: 'muted', text: t('Updating from the site is not set up on this server yet. Run ./install.sh on the server once more: it adds the update helper. Or update by hand:') }),
+        h('pre', { class: 'creds', text: 'cd /opt/quickfiles\ngit pull\ndocker compose up -d --build' }));
+      return;
+    }
+    const st = data.status || {};
+    const cur = st.current || {};
+    const busy = data.pending || st.state === 'checking' || st.state === 'updating';
+    const recentDone = st.state === 'done' && Date.now() / 1000 - (st.finished || 0) < 900;
+    if (st.state === 'updating') sawUpdating = true;
+    const parts = [];
+    parts.push(h('dl', { class: 'kv' },
+      h('dt', { text: t('Version') }),
+      h('dd', {}, cur.commit ? [h('code', { text: cur.commit.slice(0, 7) }), ` · ${fmtDateTime(cur.date)}`] : '—'),
+      cur.subject ? [h('dt', { text: t('Latest change') }), h('dd', { text: cur.subject })] : null,
+      st.branch ? [h('dt', { text: t('Branch') }), h('dd', {}, h('code', { text: st.branch }))] : null,
+      st.checked ? [h('dt', { text: t('Last check') }), h('dd', { text: fmtDateTime(st.checked) })] : null));
+
+    if (data.no_answer) {
+      parts.push(h('div', { class: 'enc-status bad' }, icon('shield'), h('span', { text: t('The server did not pick up the request. Check the update helper on the server: systemctl status quickfiles-update.path') })));
+    } else if (busy) {
+      const text = st.state === 'updating'
+        ? (st.step === 'build' ? t('Building and restarting the site… This usually takes 1–3 minutes.') : t('Downloading the new version…'))
+        : (data.pending === 'run' ? t('Starting the update…') : t('Checking GitHub…'));
+      parts.push(h('div', { class: 'enc-status' }, icon('refresh', 'spin'), h('span', { text })));
+      if (st.state === 'updating' && st.log) parts.push(h('pre', { class: 'creds upd-log', text: st.log }));
+    } else if (st.state === 'error') {
+      parts.push(h('div', { class: 'enc-status bad' }, icon('shield'), h('span', { text: t(UPDATE_ERRORS[st.error] || UPDATE_ERRORS.internal) })));
+      if (st.detail) parts.push(h('pre', { class: 'creds upd-log', text: st.detail }));
+      if (st.log) parts.push(h('details', { class: 'upd-details' }, h('summary', { text: t('Log') }), h('pre', { class: 'creds upd-log', text: st.log })));
+    } else if (recentDone) {
+      parts.push(h('div', { class: 'enc-status' }, icon('check'), h('span', { text: t('Updated. Reload the page to use the new version.') })));
+      parts.push(h('div', { class: 'tg-actions' }, h('button', { class: 'btn primary', type: 'button', onclick: () => location.reload() }, icon('refresh'), t('Reload the page'))));
+    } else if (st.state === 'checked' && !st.behind && st.pending_deploy) {
+      parts.push(h('div', { class: 'enc-status bad' }, icon('shield'), h('span', { text: t('The new version is downloaded, but the site still runs the previous one: the last build did not finish. Press “Update now” to build it again.') })));
+    } else if ((st.state === 'checked' || st.state === 'uptodate') && !st.behind) {
+      parts.push(h('div', { class: 'enc-status' }, icon('check'), h('span', { text: t('You have the latest version.') })));
+    } else if (st.state === 'checked' && st.behind) {
+      parts.push(h('div', { class: 'sub-title', text: t('New changes: {0}', st.behind) }));
+      parts.push(h('ul', { class: 'upd-changes' }, (st.changes || []).map((c) => h('li', {},
+        h('code', { text: c.commit }), h('span', { text: ` ${c.subject}` }), h('span', { class: 'muted', text: ` · ${fmtDate(c.date)}` })))));
+      parts.push(h('p', { class: 'hint', text: t('During the update the site restarts and is unavailable for a minute or two. Uploads in progress will be interrupted.') }));
+    }
+
+    const buttons = [];
+    if (!busy && !recentDone) {
+      buttons.push(h('button', { class: 'btn', type: 'button', onclick: safe(() => request('check')) }, icon('refresh'), t('Check for updates')));
+      if (st.state === 'checked' && (st.behind || st.pending_deploy)) {
+        buttons.push(h('button', {
+          class: 'btn primary', type: 'button',
+          onclick: safe(async () => {
+            const ok = await confirmDialog({
+              title: t('Update now?'),
+              text: t('The site restarts and is unavailable for a minute or two. Uploads in progress will be interrupted.'),
+              ok: t('Update'),
+            });
+            if (ok) request('run');
+          }),
+        }, icon('download'), t('Update now')));
+      }
+    }
+    if (buttons.length) parts.push(h('div', { class: 'tg-actions' }, buttons));
+    fill(body, parts);
+    if (busy || restarting) {
+      restarting = false;
+      again();
+    }
   }
   await load();
 }

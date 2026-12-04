@@ -172,6 +172,8 @@ RU = {
     "The encryption key is not loaded": "Ключ шифрования не загружен",
     "The server is busy, try again in a minute": "Сервер занят, попробуйте через минуту",
     "Session not found": "Сеанс не найден",
+    "Updating from the site is not set up on this server": "Обновление с сайта на этом сервере не настроено",
+    "The update is already running": "Обновление уже идёт",
     "Too many downloads at once": "Слишком много скачиваний одновременно",
     "ERROR: too many downloads are running at the same time.": "ОШИБКА: одновременно идёт слишком много скачиваний.",
     "Wait until the other downloads finish and try again.": "Дождитесь, пока закончатся другие скачивания, и попробуйте снова.",

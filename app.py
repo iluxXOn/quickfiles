@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import json
 import logging
 import math
 import mimetypes
@@ -1869,6 +1870,60 @@ def api_encryption_key():
 
 if WRITABLE:
     vaultcrypt.start_sweeper(FILES_DIR, lock=uploads.move_lock, min_free=MIN_FREE, log=log)
+
+
+# ------------------------------------------------------------ обновление --
+# Кнопка «Обновить» для администратора. Сам сайт ничего не обновляет и доступа к Docker
+# не имеет: он только оставляет файл-запрос в data/, а проверку и обновление делает
+# помощник на сервере от root (deploy/update_helper.py, запускается через systemd).
+# Состояние помощник пишет в update-status/status.json — сайт видит его только для чтения.
+
+UPDATE_DIR = Path(os.environ["VAULT_UPDATE_DIR"]) if os.environ.get("VAULT_UPDATE_DIR") else None
+UPDATE_REQUESTS = {"check": DATA_DIR / "update-check", "run": DATA_DIR / "update-run"}
+UPDATE_NO_ANSWER = 90   # запрос лежит дольше — помощник на сервере, видимо, не запущен
+
+
+def update_status():
+    if UPDATE_DIR is None:
+        return None
+    try:
+        data = json.loads((UPDATE_DIR / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@app.get("/api/update")
+@need("a")
+def api_update():
+    st = update_status()
+    pending, waiting = None, 0
+    for action, path in UPDATE_REQUESTS.items():
+        try:
+            age = time.time() - path.stat().st_mtime
+        except OSError:
+            continue
+        pending, waiting = action, int(age)
+    return jsonify(available=st is not None, status=st, pending=pending,
+                   no_answer=pending is not None and waiting > UPDATE_NO_ANSWER)
+
+
+@app.post("/api/update/<action>")
+@need("a")
+def api_update_request(action):
+    if action not in UPDATE_REQUESTS:
+        raise not_found()
+    st = update_status()
+    if st is None:
+        raise HttpError(409, "Updating from the site is not set up on this server")
+    if st.get("state") in ("checking", "updating"):
+        raise HttpError(409, "The update is already running")
+    path = UPDATE_REQUESTS[action]
+    if not path.exists():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        os.close(fd)
+    log.warning("update %s requested by=%s ip=%s", action, g.user["name"], client_ip())
+    return jsonify(ok=True)
 
 
 # ------------------------------------------------------------- Telegram --
