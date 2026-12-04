@@ -533,10 +533,14 @@ function newItems() {
     { icon: 'folder-plus', label: t('New folder'), run: safe(newFolder) },
     '-',
     ...uploadItems(),
+    // ссылка, по которой человек без аккаунта пришлёт файлы (раздел «Ссылки» → «Передачи»)
+    ...(isAdmin() ? ['-', { icon: 'send', label: t('New transfer'), run: safe(newTransferDialog) }] : []),
   ];
 }
 function openNewMenu(anchor, above = false) {
-  openMenu(newItems(), above ? { x: anchor.getBoundingClientRect().right - 220, y: anchor.getBoundingClientRect().top - 150 } : anchor);
+  // над кнопкой «+» на телефоне: openMenu сам поднимет меню, раз ниже нет места
+  const r = anchor.getBoundingClientRect();
+  openMenu(newItems(), above ? { x: r.right - 220, y: r.top } : anchor);
 }
 
 function actionItems(sel) {
