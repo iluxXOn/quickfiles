@@ -62,6 +62,7 @@ def norm_lang(value) -> str:
 PLURALS = {
     "file": ("file", "files", "файл", "файла", "файлов"),
     "folder": ("folder", "folders", "папка", "папки", "папок"),
+    "day": ("day", "days", "день", "дня", "дней"),
 }
 
 
@@ -202,4 +203,180 @@ RU = {
     "📂 Open folder": "📂 Открыть папку",
     "Download link: {0}": "Ссылка на скачивание: {0}",
     "🔗 Download page": "🔗 Страница скачивания",
+    # бот: привязка и справка
+    "👋 This is the bot of the <b>{0}</b> file vault.\n\nTo use it, link your account: open {1}, sign in and in the "
+    "account menu (top right) choose <b>Telegram bot</b> → <b>Open Telegram</b>.\n\nYour Telegram ID: <code>{2}</code>":
+        "👋 Это бот файлового хранилища <b>{0}</b>.\n\nЧтобы пользоваться им, привяжите аккаунт: откройте {1}, войдите "
+        "и в меню аккаунта (справа вверху) выберите <b>Telegram-бот</b> → <b>Открыть Telegram</b>.\n\n"
+        "Ваш Telegram ID: <code>{2}</code>",
+    "the vault website": "сайт хранилища",
+    "The account is not linked, see /start": "Аккаунт не привязан — см. /start",
+    "Too many attempts. Wait 10 minutes.": "Слишком много попыток. Подождите 10 минут.",
+    "⛔️ The link for linking has expired or has already been used.\nGet a new one on the website: account menu → Telegram bot.":
+        "⛔️ Ссылка для привязки устарела или уже использована.\nПолучите новую на сайте: меню аккаунта → Telegram-бот.",
+    "✅ Telegram is linked to the user <b>{0}</b> on <b>{1}</b>.": "✅ Telegram привязан к пользователю <b>{0}</b> на <b>{1}</b>.",
+    "👋 Hi, <b>{0}</b>!": "👋 Привет, <b>{0}</b>!",
+    "📂 My files": "📂 Мои файлы",
+    "📤 <b>Upload:</b> just send a file, photo, video or voice message and it is saved to the vault (now to "
+    "<code>{0}</code>). To keep a photo uncompressed, send it <i>as a file</i>.":
+        "📤 <b>Загрузка:</b> просто пришлите файл, фото, видео или голосовое — оно сохранится в хранилище "
+        "(сейчас в <code>{0}</code>). Чтобы фото не сжималось, отправляйте его <i>как файл</i>.",
+    "📂 <b>Files:</b> /files shows folders and files as buttons. Photos and videos open right in the chat, other files "
+    "can be downloaded or shared.":
+        "📂 <b>Файлы:</b> /files — папки и файлы кнопками. Фото и видео открываются прямо в чате, "
+        "остальные файлы можно скачать или поделиться ими.",
+    "🔎 <b>Search:</b> type part of a file name.": "🔎 <b>Поиск:</b> напишите часть имени файла.",
+    "🔗 <b>Link:</b> on a file card, “Share link”: anyone can open it without signing in.":
+        "🔗 <b>Ссылка:</b> в карточке файла — «Поделиться ссылкой»: открыть её может кто угодно, вход не нужен.",
+    "📨 <b>Transfer:</b> /transfer creates a link for someone without an account to send you files; /transfers lists them.":
+        "📨 <b>Передача:</b> /transfer — ссылка, по которой человек без аккаунта пришлёт вам файлы; /transfers — список передач.",
+    "/files — my files · /upload — where to save · /me — account · /unlink — unlink Telegram":
+        "/files — мои файлы · /upload — куда сохранять · /me — аккаунт · /unlink — отвязать Telegram",
+    "Telegram limits: send to the bot up to {0}, get from the bot up to {1}.":
+        "Лимит Telegram: прислать боту до {0}, получить от бота до {1}.",
+    # бот: меню команд
+    "My files": "Мои файлы",
+    "Where the files you send are saved": "Куда сохранять присланные файлы",
+    "Find a file": "Найти файл",
+    "New transfer: a link for sending you files": "Новая передача: ссылка, чтобы прислать вам файлы",
+    "Transfers": "Передачи",
+    "My account": "Мой аккаунт",
+    "How to use the bot": "Как пользоваться",
+    "Unlink Telegram": "Отвязать Telegram",
+    # бот: аккаунт
+    "download": "скачивание",
+    "upload": "загрузка",
+    "delete": "удаление",
+    "links": "ссылки",
+    "administrator (all permissions)": "администратор (все права)",
+    "none": "нет",
+    "👤 <b>{0}</b> on {1}\nPermissions: {2}\nVisible folder: <code>/{3}</code>\nFiles from Telegram are saved to: <code>{4}</code>":
+        "👤 <b>{0}</b> на {1}\nПрава: {2}\nВидимая папка: <code>/{3}</code>\nФайлы из Telegram сохраняются в: <code>{4}</code>",
+    "Telegram is unlinked. To use the bot again, link it on the website.":
+        "Telegram отвязан. Чтобы снова пользоваться ботом, привяжите его на сайте.",
+    "Your account is not allowed to upload files.": "У вашего аккаунта нет права загружать файлы.",
+    "📥 Everything you send to the bot is saved to <code>{0}</code>.\nTo choose another folder, open it with /files and tap “📥 Save here”.":
+        "📥 Всё, что вы присылаете боту, сохраняется в <code>{0}</code>.\n"
+        "Чтобы выбрать другую папку, откройте её через /files и нажмите «📥 Сохранять сюда».",
+    "📂 Choose a folder": "📂 Выбрать папку",
+    # бот: поиск и папки
+    "Type what to search for, for example <code>/search report</code>, or just send part of a name.":
+        "Напишите, что искать: например <code>/search отчёт</code> — или просто отправьте часть имени.",
+    "🔎 Nothing found for “{0}”.": "🔎 Ничего не найдено по запросу «{0}».",
+    " (first 20 shown)": " (показаны первые 20)",
+    "🔎 Found for “{0}”{1}:": "🔎 Найдено по «{0}»{1}:",
+    "⚠️ Folder not found, showing the root.": "⚠️ Папка не найдена — показываю корень.",
+    "🖼 Photos and videos ({0})": "🖼 Фото и видео ({0})",
+    "⬆️ Up": "⬆️ Наверх",
+    "📥 Save here": "📥 Сохранять сюда",
+    "🔗 Folder": "🔗 Папка",
+    "The folder is empty.": "Папка пуста.",
+    "📥 Everything you send to the bot is saved here.": "📥 Сюда сохраняется всё, что вы присылаете боту.",
+    "The menu is outdated, open /files again": "Меню устарело — откройте /files заново",
+    "📥 Files are now saved to {0}": "📥 Теперь файлы сохраняются в {0}",
+    "No permission to upload": "Нет права загрузки",
+    # бот: файлы, фото и видео
+    "⬇️ Download": "⬇️ Скачать",
+    " (as a link)": " (ссылкой)",
+    "⬇️ Original file": "⬇️ Оригинал файлом",
+    "🔗 Share link": "🔗 Поделиться ссылкой",
+    "🗑 Delete": "🗑 Удалить",
+    "« Back": "« Назад",
+    "Sending…": "Отправляю…",
+    "No permission to download": "Нет права скачивания",
+    "There are no photos or videos here": "Здесь нет фото и видео",
+    "🖼 <b>{0}</b>: {1}–{2} of {3}": "🖼 <b>{0}</b>: {1}–{2} из {3}",
+    "▶️ Next {0}": "▶️ Ещё {0}",
+    "📦 <b>{0}</b> ({1}) is larger than the Telegram limit ({2}).\n\nDownload it with the link (valid for 1 day):\n{3}":
+        "📦 <b>{0}</b> ({1}) больше лимита Telegram ({2}).\n\nСкачайте по ссылке (действует 1 день):\n{3}",
+    "📦 <b>{0}</b> is larger than the Telegram limit ({1}).": "📦 <b>{0}</b> больше лимита Telegram ({1}).",
+    "Download it on the website: {0}": "Скачайте его на сайте: {0}",
+    "Download it on the website.": "Скачайте его на сайте.",
+    # бот: ссылки и удаление
+    "valid for 1 day": "действует 1 день",
+    "valid for 7 days": "действует 7 дней",
+    "valid for 30 days": "действует 30 дней",
+    "one-time, valid for 7 days": "одноразовая, действует 7 дней",
+    "no expiry": "бессрочная",
+    "Your account is not allowed to share links": "У вашего аккаунта нет права делиться ссылками",
+    "No permission to share links": "Нет права делиться ссылками",
+    "1 day": "1 день",
+    "7 days": "7 дней",
+    "30 days": "30 дней",
+    "One-time": "Одноразовая",
+    "No expiry": "Бессрочная",
+    "🔗 Link to <b>{0}</b>\nAnyone with it can download without signing in. How long should it work?":
+        "🔗 Ссылка на <b>{0}</b>\nПо ней можно скачать без входа на сайт. Сколько она должна действовать?",
+    "Link created": "Ссылка создана",
+    "🔗 <b>{0}</b> — {1}. Open or forward the link; the download starts without signing in:\n{2}":
+        "🔗 <b>{0}</b> — {1}. Откройте или перешлите ссылку — скачивание начнётся без входа:\n{2}",
+    "No permission to delete": "Нет права удаления",
+    "🗑 Delete the folder <b>{0}</b> with everything in it?\nThis cannot be undone.":
+        "🗑 Удалить папку <b>{0}</b> со всем содержимым?\nЭто действие нельзя отменить.",
+    "🗑 Delete the file <b>{0}</b>?\nThis cannot be undone.": "🗑 Удалить файл <b>{0}</b>?\nЭто действие нельзя отменить.",
+    "Yes, delete": "Да, удалить",
+    "Cancel": "Отмена",
+    "Deleted": "Удалено",
+    # бот: загрузка
+    "📦 The file is larger than {0}: Telegram does not let bots download such files.":
+        "📦 Файл больше {0} — Telegram не даёт ботам скачивать такие файлы.",
+    "Upload it on the website: {0}": "Загрузите его через сайт: {0}",
+    "Upload it on the website.": "Загрузите его через сайт.",
+    "💾 Not enough space on the server ({0} free).": "💾 На сервере не хватает места (свободно {0}).",
+    "⏳ Receiving <b>{0}</b> ({1})…": "⏳ Получаю <b>{0}</b> ({1})…",
+    "❌ Could not save {0}: {1}": "❌ Не удалось сохранить {0}: {1}",
+    "🔗 Link": "🔗 Ссылка",
+    "(the name was taken, saved as “{0}”)": "(имя было занято — сохранено как «{0}»)",
+    "✅ Saved: <code>{0}</code> · {1}": "✅ Сохранено: <code>{0}</code> · {1}",
+    "⚠️ Error: {0}": "⚠️ Ошибка: {0}",
+    # бот: передачи
+    "Only an administrator can create transfers.": "Передачами может управлять только администратор.",
+    "📨 <b>New transfer</b>": "📨 <b>Новая передача</b>",
+    "The person opens the link, sends files once (no account needed) and gets a download link to pass on.":
+        "Человек открывает ссылку, один раз отправляет файлы (аккаунт не нужен) и получает ссылку на скачивание, "
+        "которую можно переслать.",
+    "Label: {0}": "Подпись: {0}",
+    "Size limit: {0}": "Лимит объёма: {0}",
+    "Files are kept for: {0}": "Сколько хранить файлы: {0}",
+    "{0} GB": "{0} ГБ",
+    "No limit": "Без лимита",
+    "Unlimited": "Безлимит",
+    "up to {0}": "до {0}",
+    "✏️ Label": "✏️ Подпись",
+    "✅ Create link": "✅ Создать ссылку",
+    "✏️ Send the label as a message, for example: <i>{0}</i>. It is shown in the list of transfers and in the notification.":
+        "✏️ Пришлите подпись сообщением, например: <i>{0}</i>. Она видна в списке передач и в уведомлении.",
+    "from Anna": "от Анны",
+    "The menu is outdated, send /transfer again": "Меню устарело — отправьте /transfer заново",
+    "Transfer #{0}": "Передача №{0}",
+    "✅ <b>{0}</b>: the link for sending files is ready": "✅ <b>{0}</b>: ссылка для отправки файлов готова",
+    "Forward it to the person. It works once, until {0}. Limit: {1}. The files are kept for {2} after they are sent.":
+        "Перешлите её человеку. Она сработает один раз, до {0}. Лимит: {1}. После отправки файлы хранятся {2}.",
+    "When the files arrive, I will message you here.": "Когда файлы придут, я напишу сюда.",
+    "Add the website address in front of the link.": "Добавьте перед ссылкой адрес сайта.",
+    "↗️ Send the link": "↗️ Переслать ссылку",
+    "Send me files with this link": "Отправьте мне файлы по этой ссылке",
+    "📨 All transfers": "📨 Все передачи",
+    "📨 <b>Transfers</b>": "📨 <b>Передачи</b>",
+    "📨 <b>Transfers</b>: {0}": "📨 <b>Передачи</b>: {0}",
+    "No transfers yet. A transfer link lets someone without an account send you files once.":
+        "Передач пока нет. По ссылке-передаче человек без аккаунта один раз присылает вам файлы.",
+    "Tap a transfer to see its links or delete it.": "Нажмите на передачу, чтобы увидеть ссылки или удалить её.",
+    "➕ New transfer": "➕ Новая передача",
+    "Waiting for files": "Ждёт файлов",
+    "Files are being sent…": "Идёт отправка…",
+    "The link has expired": "Срок ссылки истёк",
+    "Received {0} · {1}": "Получено: {0} · {1}",
+    "Downloads: {0}": "Скачиваний: {0}",
+    "The files will be deleted on {0}": "Файлы удалятся {0}",
+    "Download link:": "Ссылка на скачивание:",
+    "Link for sending (works once, until {0}):": "Ссылка для отправки (сработает один раз, до {0}):",
+    "Created {0} by {1}": "Создана {0}, {1}",
+    "🗑 Delete transfer “{0}”?": "🗑 Удалить передачу «{0}»?",
+    "The download link stops working and the received files are deleted.":
+        "Ссылка на скачивание перестанет работать, полученные файлы будут удалены.",
+    "The link for sending stops working.": "Ссылка для отправки перестанет работать.",
+    "Files are being sent with this link right now. Try again later or delete the transfer on the website.":
+        "По этой ссылке прямо сейчас отправляют файлы. Попробуйте позже или удалите передачу на сайте.",
+    "Transfer deleted": "Передача удалена",
 }

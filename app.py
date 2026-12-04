@@ -42,7 +42,7 @@ import storage  # noqa: E402 — после загрузки .env
 import vaultcrypt  # noqa: E402
 from vaultcrypt import CryptoError  # noqa: E402
 from storage import (  # noqa: E402
-    FILES_DIR, STAGING, HttpError, clean_name, entry_info, free_name, inside, make_dirs,
+    FILES_DIR, STAGING, HttpError, clean_label, clean_name, entry_info, free_name, inside, make_dirs,
     move_into_place, norm, not_found, scan_dir, split_rel, storage_rel, user_root, walk,
 )
 os.umask(0o022)  # загруженные файлы: 644, папки: 755
@@ -1437,11 +1437,6 @@ def transfer_json(t) -> dict:
 def rel_to_root(path: Path, root: Path):
     """Путь относительно корня пользователя или None, если он вне его папки."""
     return str(path.relative_to(root)) if inside(path, root) else None
-
-
-def clean_label(label) -> str:
-    label = "".join(c for c in str(label or "") if not storage.bad_chars(c)).strip()
-    return " ".join(label.split())[:60]
 
 
 def guest_file_name(name: str) -> str:

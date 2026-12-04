@@ -58,6 +58,12 @@ def bad_chars(name: str) -> bool:
     return any(c in BIDI or unicodedata.category(c) == "Cc" for c in name)
 
 
+def clean_label(label) -> str:
+    """Подпись передачи («от Анны»): без невидимых символов, одной строкой, до 60 символов."""
+    label = "".join(c for c in str(label or "") if not bad_chars(c)).strip()
+    return " ".join(label.split())[:60]
+
+
 def clean_name(name: str) -> str:
     if not name or name in (".", "..") or "/" in name or len(name.encode()) > 255:
         raise HttpError(400, M("Invalid name: {0}", repr(name)))
