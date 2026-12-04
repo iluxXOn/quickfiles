@@ -26,7 +26,7 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export class AuthLost extends Error {}
 let lostHandler = null;
 export function onAuthLost(fn) { lostHandler = fn; }
-export function triggerAuthLost() { if (lostHandler) lostHandler(); }
+export function triggerAuthLost(data) { if (lostHandler) lostHandler(data || {}); }
 
 export async function api(url, { method = 'GET', body } = {}) {
   const headers = { Accept: 'application/json', 'X-Lang': lang };
@@ -44,7 +44,7 @@ export async function api(url, { method = 'GET', body } = {}) {
   let data = {};
   try { data = await res.json(); } catch { /* not json */ }
   if (res.status === 401 && lostHandler && !url.startsWith('/api/login')) {
-    lostHandler();
+    lostHandler(data);
     throw new AuthLost(t('Session expired'));
   }
   return { ok: res.ok, status: res.status, data };
@@ -156,4 +156,40 @@ export function applyTheme(theme) {
   const bg = getComputedStyle(document.body).getPropertyValue('--bg').trim();
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta && bg) meta.setAttribute('content', bg);
+}
+
+// ------------------------------------------------ вход по коду из приложения --
+/** QR-код из строк «0101…» (их готовит сервер) — SVG: чёрное на белом, с полем в 4 клетки. */
+export function qrSvg(rows, label) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const n = rows.length;
+  const full = n + 8;
+  const el = (tag, attrs) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    return e;
+  };
+  let d = '';
+  rows.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) {
+      if (row[x] !== '1') continue;
+      let w = 1;
+      while (row[x + w] === '1') w++;
+      d += `M${x + 4} ${y + 4}h${w}v1h-${w}z`;
+      x += w - 1;
+    }
+  });
+  const svg = el('svg', { viewBox: `0 0 ${full} ${full}`, class: 'qr', role: 'img', 'aria-label': label || 'QR', 'shape-rendering': 'crispEdges' });
+  svg.append(el('rect', { width: full, height: full, fill: '#fff' }), el('path', { d, fill: '#000' }));
+  return svg;
+}
+
+/** Ключ приложения группами по 4 знака — так его проще набрать вручную. */
+export const keyGroups = (secret) => secret.replace(/(.{4})(?=.)/g, '$1 ');
+
+/** Текст файла с запасными кодами. */
+export function recoveryText(codes, user, host) {
+  return [t('vault recovery codes — {0} on {1}', user, host), '',
+    t('If you lose your phone, sign in with one of these codes instead of the code from the app.'),
+    t('Each code works once.'), '', ...codes, ''].join('\n');
 }

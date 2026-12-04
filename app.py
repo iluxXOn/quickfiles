@@ -339,9 +339,60 @@ class Slots:
                 self._by_ip.pop(ip, None)
 
 
+class Pending:
+    """Начатое и не законченное: вход, где пароль уже верный, а код из приложения ещё не введён,
+    или настройка приложения-аутентификатора. Живёт ttl секунд, даёт tries попыток ввести код."""
+
+    def __init__(self, ttl: int = 300, tries: int = 5):
+        self.ttl, self.tries = ttl, tries
+        self._lock = threading.Lock()
+        self._items = {}
+
+    def add(self, **fields) -> str:
+        token = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._lock:
+            if len(self._items) > 2000:
+                self._items = {k: v for k, v in self._items.items() if now - v["at"] < self.ttl}
+                while len(self._items) > 2000:
+                    self._items.pop(next(iter(self._items)))
+            self._items[token] = dict(fields, at=now, failed=0)
+        return token
+
+    def get(self, token):
+        if not isinstance(token, str):
+            return None
+        with self._lock:
+            item = self._items.get(token)
+            if item is not None and time.monotonic() - item["at"] >= self.ttl:
+                del self._items[token]
+                return None
+            return item
+
+    def failed(self, token) -> int:
+        """Неверный код. Возвращает, сколько попыток осталось (0 — начинать заново)."""
+        with self._lock:
+            item = self._items.get(token)
+            if item is None:
+                return 0
+            item["failed"] += 1
+            left = self.tries - item["failed"]
+            if left <= 0:
+                del self._items[token]
+            return max(0, left)
+
+    def drop(self, token) -> bool:
+        """Закончить. False — уже закончил другой (параллельный) запрос."""
+        with self._lock:
+            return self._items.pop(token, None) is not None if isinstance(token, str) else False
+
+
 limiter = LoginLimiter(MAX_FAILS, LOCK_SECONDS)
 bad_links = LoginLimiter(30, 15 * 60)  # перебор токенов публичных ссылок
 accounts = AccountThrottle()
+# подбор кода из приложения (пароль уже известен): после 5 ошибок — не чаще раза в минуту
+code_throttle = AccountThrottle(free=5, window=6 * 3600, gap=60)
+pending = Pending()
 public_downloads = Slots(per_ip=3, total=10)   # скачивания по ссылкам /s/ и /t/ (у gunicorn 32 потока)
 guest_uploads = Slots(per_ip=3, total=6)       # куски файлов от гостей по ссылкам передач
 _hash_slots = threading.BoundedSemaphore(2)    # не больше двух scrypt одновременно
@@ -442,7 +493,13 @@ def current_session():
 def current_user():
     if "user" not in g:
         sess = current_session()
-        g.user = core.get_user_by_id(db(), sess["uid"]) if sess is not None else None
+        user = core.get_user_by_id(db(), sess["uid"]) if sess is not None else None
+        if user is not None and "a" in user["perms"] and not core.totp_on(user):
+            # администратор входит только с кодом из приложения. Сеанс без него (вход до обновления,
+            # или права администратора выданы недавно) не действует; сайт просит войти и настроить код,
+            # а после настройки такие сеансы завершаются (см. login_code).
+            g.sess, g.need_2fa, user = None, True, None
+        g.user = user
     return g.user
 
 
@@ -482,7 +539,7 @@ def need(perms: str = ""):
             user = current_user()
             if user is None:
                 drain_body()
-                return err("You are not logged in", 401)
+                return err("You are not logged in", 401, **({"code": "2fa_required"} if g.get("need_2fa") else {}))
             if perms and not any(has(user, p) for p in perms):
                 drain_body()
                 return err("Permission denied", 403)
@@ -545,6 +602,8 @@ def me():
     user = current_user()
     data = {"authed": user is not None, "host": HOST}
     if user is None:
+        if g.get("need_2fa"):
+            data["reason"] = "2fa_required"
         return jsonify(data)
     prev = None
     if g.sess["prev"]:
@@ -600,8 +659,23 @@ def login():
         log.warning("login failed user=%s ip=%s", name[:32], ip)
         time.sleep(0.3)
         return jsonify(error="denied", attempts_left=limiter.remaining(ip)), 401
+    session.clear()
+    if core.totp_on(user) or "a" in user["perms"]:
+        # пароль верный, но нужен ещё код из приложения (администратор без него — сначала настройка).
+        # Сброс счётчиков неудач — только после кода, иначе пароль открыл бы бесконечный подбор кода.
+        limiter.refund(ip)
+        secret = None if core.totp_on(user) else core.totp_new_secret()
+        session["pend"] = pending.add(uid=user["id"], ver=user["ver"], secret=secret)
+        log.info("login password ok, waiting for %s user=%s ip=%s", "code" if secret is None else "2fa setup", user["name"], ip)
+        if secret is None:
+            return jsonify(need="code")
+        return jsonify(need="setup", **totp_setup_info(user["name"], secret))
     limiter.success(ip)
     accounts.success(name)
+    return jsonify(finish_login(user, ip))
+
+
+def finish_login(user, ip: str) -> dict:
     con = db()
     core.prune_sessions(con, SESSION_IDLE)
     prev = f"{user['last_login']}|{user['last_ip'] or ''}" if user["last_login"] else None
@@ -611,7 +685,82 @@ def login():
     session["sid"] = token
     core.record_login(con, user["id"], ip)
     log.info("login ok user=%s ip=%s", user["name"], ip)
-    return jsonify(ok=True, user=user["name"], host=HOST)
+    return {"ok": True, "user": user["name"], "host": HOST}
+
+
+@app.post("/api/login/code")
+def login_code():
+    """Второй шаг входа: код из приложения или запасной код (а для администратора без кода —
+    первый код из только что настроенного приложения)."""
+    ip = client_ip()
+    token = session.get("pend")
+    item = pending.get(token)
+    if item is None:
+        return jsonify(error="expired"), 401
+    wait = limiter.begin(ip)
+    if wait:
+        return jsonify(error="locked", retry_after=wait), 429
+    wait = code_throttle.wait(item["uid"])
+    if wait:
+        limiter.refund(ip)
+        return jsonify(error="account_locked", retry_after=wait), 429
+    con = db()
+    user = core.get_user_by_id(con, item["uid"])
+    if user is None or user["ver"] != item["ver"]:   # пользователя удалили или сменили пароль
+        pending.drop(token)
+        session.pop("pend", None)
+        limiter.refund(ip)
+        return jsonify(error="expired"), 401
+    code = str(json_body().get("code", ""))[:64]
+    counter = None
+    if item["secret"]:
+        counter = core.totp_match(item["secret"], code)
+        kind = "setup" if counter is not None else None
+    else:
+        kind = core.totp_check(con, user["id"], code)
+    if kind is None:
+        left = pending.failed(token)
+        code_throttle.failed(user["id"])
+        log.warning("login code wrong user=%s ip=%s", user["name"], ip)
+        time.sleep(0.3)
+        if not left:
+            session.pop("pend", None)
+            return jsonify(error="expired", too_many=True), 401
+        return jsonify(error="bad_code", attempts_left=min(left, limiter.remaining(ip))), 401
+    if not pending.drop(token):   # тот же вход уже завершил параллельный запрос
+        return jsonify(error="expired"), 401
+    codes = None
+    if kind == "setup":
+        codes = core.totp_enable(con, user["id"], item["secret"], counter)
+        # сеансы, открытые без кода (до обновления или до выдачи прав администратора), больше не нужны
+        ended = core.end_sessions(con, user["id"])
+        log.info("2fa enabled user=%s ip=%s (at login, %d old sessions ended)", user["name"], ip, ended)
+    elif kind == "recovery":
+        log.warning("login with a recovery code user=%s ip=%s", user["name"], ip)
+    limiter.success(ip)
+    accounts.success(user["name"])
+    code_throttle.success(user["id"])
+    data = finish_login(core.get_user_by_id(con, user["id"]), ip)
+    if codes:
+        data["recovery_codes"] = codes
+    if kind == "recovery":
+        data["recovery_left"] = core.recovery_left(core.get_user_by_id(con, user["id"]))
+    return jsonify(data)
+
+
+def qr_rows(text: str):
+    """QR-код строками из 0 и 1 (рисует браузер). None — нет библиотеки segno: тогда только ключ и ссылка."""
+    try:
+        import segno
+    except ImportError:
+        return None
+    qr = segno.make(text, error="m", micro=False)
+    return ["".join("1" if v else "0" for v in row) for row in qr.matrix_iter(scale=1, border=0)]
+
+
+def totp_setup_info(name: str, secret: str) -> dict:
+    uri = core.totp_uri(secret, name, HOST)
+    return {"secret": secret, "uri": uri, "qr": qr_rows(uri), "account": name, "issuer": HOST}
 
 
 @app.post("/api/logout")
@@ -684,6 +833,85 @@ def api_passwd():
     except ValueError as e:
         raise HttpError(400, e.args[0] if e.args else str(e))
     log.info("passwd by=%s user=%s", me_["name"], target)
+    return jsonify(ok=True)
+
+
+# ------------------------------------------------- вход по коду из приложения --
+
+def check_own_password(password) -> None:
+    """Подтверждение паролем для важных изменений (украденной cookie для них мало)."""
+    ip = client_ip()
+    wait = limiter.begin(ip)
+    if wait:
+        raise HttpError(429, "Too many attempts, try again later", retry_after=wait)
+    with hash_slot():
+        if not core.verify_password(str(password or ""), g.user["pw"]):
+            raise HttpError(403, "Wrong password")
+    limiter.success(ip)
+
+
+def two_fa_json(user) -> dict:
+    return {"on": core.totp_on(user), "required": "a" in user["perms"], "codes_left": core.recovery_left(user)}
+
+
+@app.get("/api/2fa")
+@need()
+def api_2fa():
+    return jsonify(two_fa_json(g.user))
+
+
+@app.post("/api/2fa/setup")
+@need()
+def api_2fa_setup():
+    """Новый ключ: включить вход по коду или перенести его на новый телефон (старый ключ
+    действует, пока новый не подтверждён кодом). Нужен пароль: иначе чужая cookie позволила бы
+    включить код на чужом телефоне и запереть хозяина аккаунта."""
+    check_own_password(json_body().get("password"))
+    secret = core.totp_new_secret()
+    session["setup2fa"] = pending.add(uid=g.user["id"], sess=g.sess["id"], secret=secret)
+    return jsonify(totp_setup_info(g.user["name"], secret))
+
+
+@app.post("/api/2fa/enable")
+@need()
+def api_2fa_enable():
+    token = session.get("setup2fa")
+    item = pending.get(token)
+    if item is None or item["uid"] != g.user["id"] or item["sess"] != g.sess["id"]:
+        raise HttpError(400, "The setup took too long. Start again.", code="expired")
+    counter = core.totp_match(item["secret"], str(json_body().get("code", ""))[:64])
+    if counter is None:
+        if not pending.failed(token):
+            session.pop("setup2fa", None)
+            raise HttpError(400, "The setup took too long. Start again.", code="expired")
+        raise HttpError(400, "Wrong code. Check that the time on your phone is set automatically.")
+    if not pending.drop(token):
+        raise HttpError(400, "The setup took too long. Start again.", code="expired")
+    session.pop("setup2fa", None)
+    codes = core.totp_enable(db(), g.user["id"], item["secret"], counter)
+    log.info("2fa enabled user=%s ip=%s", g.user["name"], client_ip())
+    return jsonify(ok=True, codes=codes)
+
+
+@app.post("/api/2fa/codes")
+@need()
+def api_2fa_codes():
+    if not core.totp_on(g.user):
+        raise HttpError(400, "Two-factor authentication is off")
+    check_own_password(json_body().get("password"))
+    codes = core.totp_new_codes(db(), g.user["id"])
+    log.info("2fa new recovery codes user=%s ip=%s", g.user["name"], client_ip())
+    return jsonify(codes=codes)
+
+
+@app.post("/api/2fa/disable")
+@need()
+def api_2fa_disable():
+    if "a" in g.user["perms"]:
+        raise HttpError(403, "Administrators always sign in with a code from the app")
+    check_own_password(json_body().get("password"))
+    core.totp_disable(db(), g.user["id"])
+    log.info("2fa disabled user=%s ip=%s", g.user["name"], client_ip())
     return jsonify(ok=True)
 
 
@@ -1171,7 +1399,8 @@ def api_mv():
 def user_json(u) -> dict:
     return {"name": u["name"], "perms": core.fmt_perms(u["perms"]), "home": u["home"],
             "created": u["created"], "last_login": u["last_login"], "last_ip": u["last_ip"],
-            "telegram": ("@" + u["tg_name"] if u["tg_name"] else "linked") if u["tg_id"] else None}
+            "telegram": ("@" + u["tg_name"] if u["tg_name"] else "linked") if u["tg_id"] else None,
+            "totp": core.totp_on(u)}
 
 
 def ensure_home(home: str) -> None:
@@ -1213,6 +1442,20 @@ def api_usermod(name):
     ensure_home(user["home"])
     log.info("usermod by=%s user=%s fields=%s", g.user["name"], user["name"], ",".join(fields))
     return jsonify(user=user_json(user))
+
+
+@app.delete("/api/users/<name>/2fa")
+@need("a")
+def api_user_2fa_off(name):
+    """Телефон потерян: администратор отключает пользователю вход по коду (свой — нельзя)."""
+    user = core.get_user(db(), name.strip().lower())
+    if user is None:
+        raise HttpError(404, M("No such user: “{0}”", name))
+    if user["id"] == g.user["id"]:
+        raise HttpError(400, "You cannot reset your own two-factor authentication")
+    core.totp_disable(db(), user["id"])
+    log.info("2fa reset by=%s user=%s", g.user["name"], user["name"])
+    return jsonify(user=user_json(core.get_user_by_id(db(), user["id"])))
 
 
 @app.delete("/api/users/<name>")

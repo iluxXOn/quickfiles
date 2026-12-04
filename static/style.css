@@ -117,6 +117,32 @@ body.theme-matrix::after, body.theme-amber::after {
 .c-warn { color: var(--warn); }
 .c-err { color: var(--err); }
 
+/* двухфакторный вход: QR-код, кнопки «Копировать»/«Скачать», ссылка в приложение */
+.qr { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+.qr-box {
+  display: inline-block;
+  width: 184px;
+  margin: 6px 0 6px 4ch;
+  padding: 0;
+  background: #fff;
+  border-radius: 4px;
+  line-height: 0;
+}
+.term-btn {
+  margin: 0;
+  padding: 0 0.7ch;
+  border: 1px solid var(--dim);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.term-btn:hover { border-color: var(--fg); }
+.term-btn:focus-visible { outline: 1px solid var(--fg); outline-offset: 1px; }
+.term-link { color: var(--path); text-decoration: underline; text-underline-offset: 3px; }
+
 .noscript { padding: 16px; }
 
 /* EN | RU в правом верхнем углу экрана входа */

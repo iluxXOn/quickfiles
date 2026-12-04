@@ -383,6 +383,8 @@ fi
 printf '\n%s━━ Готово ━━%s\n' "$B$G" "$N"
 cat <<EOF
   Сайт:            ${B}${SITE_URL}${N}   (вход: ${ADMIN:-admin} и ваш пароль)
+  Вход по коду:    администратор входит с кодом из приложения-аутентификатора (Google Authenticator,
+                   Aegis, 2FAS…). При первом входе сайт покажет QR-код — держите телефон под рукой.
 $( [[ $PROFILES == *bot* ]] && printf '  Telegram-бот:    %shttps://t.me/%s%s\n' "$B" "${BOT_USER:-?}" "$N" )
   Файлы на сервере: ${PROJECT_DIR}/files
   Пользователи:    на сайте → Users   (или python3 vaultctl.py users)
@@ -394,4 +396,5 @@ $( [[ $PROFILES == *bot* ]] && printf '  Telegram-бот:    %shttps://t.me/%s%s
     docker compose logs -f            журнал
     git pull && ./install.sh          обновить (или на сайте: меню аккаунта → Обновления)
     python3 vaultctl.py passwd ${ADMIN:-admin}   сбросить пароль
+    python3 vaultctl.py 2fa-off ${ADMIN:-admin}  сбросить вход по коду (если потерян телефон)
 EOF

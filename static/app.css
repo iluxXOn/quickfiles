@@ -427,6 +427,10 @@ a.btn { text-decoration: none; }
 .tg-body code { color: var(--accent); }
 .tg-mark { display: inline-flex; align-items: center; gap: 4px; color: var(--path); }
 .tg-mark .ic { width: 12px; height: 12px; }
+.user-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--dim); font-size: 12px; min-width: 0; }
+.user-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tfa-mark { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); }
+.tfa-mark .ic { width: 12px; height: 12px; }
 
 /* выбор папки (перемещение) */
 .picker-crumb { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
@@ -715,3 +719,15 @@ a.btn { text-decoration: none; }
 .upd-details summary { cursor: pointer; color: var(--dim); margin-bottom: 8px; }
 .ic.spin { animation: spin 1.1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* двухфакторный вход */
+.tfa-steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 14px; }
+.tfa-steps li::marker { color: var(--accent); font-weight: 700; }
+.tfa-qr { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin-top: 10px; }
+.tfa-qr .qr-box { margin: 0; width: 168px; flex: none; }
+.tfa-key { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1 1 220px; }
+.tfa-key code { color: var(--accent); font-size: 14px; letter-spacing: 0.04em; overflow-wrap: anywhere; }
+.tfa-confirm { margin-top: 8px; max-width: 320px; }
+.tfa-code { letter-spacing: 0.2em; }
+.tfa-codes { columns: 2; column-gap: 32px; font-size: 15px; letter-spacing: 0.04em; }
+.tfa-back { align-self: flex-start; }

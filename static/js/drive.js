@@ -1,7 +1,7 @@
 // Файловый менеджер в духе Google Drive: папки, загрузка, ссылки, пользователи.
 import {
   h, api, errText, qs, dlUrl, humanSize, fmtDate, fmtDateTime, fmtIn, kindOf, previewKind,
-  copyText, THEMES, applyTheme, getTheme, AuthLost, triggerAuthLost,
+  copyText, THEMES, applyTheme, getTheme, AuthLost, triggerAuthLost, qrSvg, keyGroups, recoveryText,
 } from './util.js';
 import { t, tp, tn, quote, lang, setLang, LANGS } from './i18n.js';
 import { icon } from './icons.js';
@@ -566,9 +566,10 @@ function openAccountMenu(anchor) {
     { header: [h('b', { text: D.user }), h('span', { class: 'muted', text: isAdmin() ? t('administrator') : permWords(D.perms) }), D.home ? h('span', { class: 'muted', text: t('folder /{0}', D.home) }) : null] },
     '-',
     { icon: 'key', label: t('Change password'), run: safe(changeOwnPassword) },
+    { icon: 'shield', label: t('Two-factor authentication'), run: safe(twoFactorDialog) },
     { icon: 'send', label: t('Telegram bot'), run: safe(telegramDialog) },
     { icon: 'terminal', label: t('Sessions'), run: safe(sessionsDialog) },
-    isAdmin() ? { icon: 'shield', label: t('Encryption'), run: safe(encryptionDialog) } : null,
+    isAdmin() ? { icon: 'lock', label: t('Encryption'), run: safe(encryptionDialog) } : null,
     isAdmin() ? { icon: 'refresh', label: t('Updates'), run: safe(updateDialog) } : null,
     ...THEMES.map((th) => ({ icon: th === theme ? 'check' : 'palette', checked: th === theme, label: t('Theme: {0}', THEME_NAMES[th] || th), run: () => applyTheme(th) })),
     '-',
@@ -1138,7 +1139,9 @@ async function renderUsers() {
     return h('div', { class: 'tbl-row' },
       h('span', { class: 'cell-user' }, h('span', { class: 'avatar', text: u.name.slice(0, 1).toUpperCase() }),
         h('span', { class: 'nm-wrap' }, h('span', { class: 'nm', text: u.name }),
-          me || u.telegram ? h('span', { class: 'in-path' }, me ? t('you') : null, me && u.telegram ? ' · ' : null,
+          me || u.telegram || u.totp ? h('span', { class: 'user-meta' },
+            me ? h('span', { text: t('you') }) : null,
+            u.totp ? h('span', { class: 'tfa-mark', title: t('Signs in with a code from an authenticator app') }, icon('shield'), t('2FA')) : null,
             u.telegram ? h('span', { class: 'tg-mark', title: t('Telegram linked') }, icon('send'), u.telegram) : null) : null)),
       permChips(u.perms, safe(async (c, on) => {
         const perms = nextPerms(u.perms, c, on);
@@ -1153,6 +1156,20 @@ async function renderUsers() {
       h('span', { class: 'muted small', text: u.last_login ? `${fmtDateTime(u.last_login)}${u.last_ip ? ' · ' + u.last_ip : ''}` : t('never') }),
       h('span', { class: 'row-actions' },
         iconBtn('key', t('Set password'), safe(() => setPasswordDialog(u))),
+        u.totp && !me ? iconBtn('shield', t('Reset two-factor authentication'), safe(async () => {
+          const ok = await confirmDialog({
+            title: t('Reset two-factor authentication for “{0}”?', u.name),
+            text: u.perms.includes('a')
+              ? t('For a lost phone. The administrator will set up the app again at the next sign-in.')
+              : t('For a lost phone. The user will sign in with the password only and can turn the code on again in the account menu.'),
+            ok: t('Reset'), danger: true,
+          });
+          if (!ok) return;
+          const rr = await api(`/api/users/${encodeURIComponent(u.name)}/2fa`, { method: 'DELETE' });
+          if (!rr.ok) { toast(errText(rr), 'err'); return; }
+          toast(t('{0}: two-factor authentication reset', u.name));
+          renderUsers();
+        })) : null,
         me ? null : iconBtn('trash', t('Delete user'), safe(async () => {
           const ok = await confirmDialog({ title: t('Delete user “{0}”?', u.name), text: t('Their files stay. Their public links stop working.'), ok: t('Delete'), danger: true });
           if (!ok) return;
@@ -1282,6 +1299,148 @@ async function changeOwnPassword() {
       },
     }],
   });
+}
+
+// ============================================ two-factor authentication
+// Вход по коду из приложения-аутентификатора. Администраторам он обязателен (настраивается
+// при входе), остальным — по желанию. Все изменения подтверждаются паролем.
+async function twoFactorDialog() {
+  const first = await api('/api/2fa');
+  if (!first.ok) { toast(errText(first), 'err'); return; }
+  let st = first.data;
+  const body = h('div', { class: 'enc-body tfa' });
+  dialog({ title: t('Two-factor authentication'), wide: true, autofocus: false, body, actions: [{ label: t('Close'), value: null }] });
+  const focusLater = (el) => requestAnimationFrame(() => el.focus());
+
+  /** Поле «Ваш пароль» с кнопкой; run(password) -> строка ошибки или null. */
+  function passwordForm(label, run, cls = 'primary') {
+    const err = h('div', { class: 'field-err', role: 'alert' });
+    let busy = false;
+    const go = safe(async () => {
+      if (busy) return;
+      if (!pw.value) { err.textContent = t('Enter your password'); pw.focus(); return; }
+      busy = true;
+      b.disabled = true;
+      try {
+        const problem = await run(pw.value);
+        if (problem) { err.textContent = problem; pw.select(); }
+      } finally { busy = false; b.disabled = false; }
+    });
+    const pw = h('input', {
+      class: 'field', type: 'password', autocomplete: 'current-password',
+      onkeydown: (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); go(); } },
+    });
+    const b = h('button', { class: `btn ${cls}`, type: 'button', onclick: go }, label);
+    focusLater(pw);
+    return h('div', { class: 'enc-form' },
+      h('label', { class: 'lbl' }, h('span', { text: t('Your password') }), h('div', { class: 'with-btn' }, pw, b)), err);
+  }
+  const back = () => h('button', { class: 'linkish tfa-back', type: 'button', onclick: statusView }, t('← Back'));
+
+  function statusView() {
+    if (!st.on) {
+      fill(body,
+        h('p', { class: 'muted', text: t('Besides the password, signing in will ask for a 6-digit code from an authenticator app on your phone. A stolen password alone is then not enough.') }),
+        passwordForm(t('Set up'), startSetup));
+      return;
+    }
+    fill(body,
+      h('div', { class: 'enc-status' }, icon('check'), h('span', { text: t('On: signing in asks for your password and a code from the authenticator app.') })),
+      h('dl', { class: 'kv' }, h('dt', { text: t('Recovery codes left') }), h('dd', { text: t('{0} of {1}', st.codes_left, 10) })),
+      st.codes_left <= 3 ? h('div', { class: 'enc-warn' }, icon('shield'), h('span', { text: t('Few recovery codes are left. Make new ones.') })) : null,
+      st.required ? h('p', { class: 'hint' }, tn('Required for administrators. If both the phone and the recovery codes are lost, it is reset on the server: {0}',
+        h('code', { text: `python3 vaultctl.py 2fa-off ${D.user}` }))) : null,
+      h('div', { class: 'tg-actions' },
+        btn('key', t('New recovery codes'), () => confirmView(t('New recovery codes'), t('You get 10 new recovery codes. The old ones stop working.'), t('Make new codes'), newCodes)),
+        btn('refresh', t('Move to a new phone'), () => confirmView(t('Move to a new phone'), t('Add the account to the app on the new phone. The code from the old phone works until the new one is confirmed.'), t('Continue'), startSetup)),
+        st.required ? null : btn('close', t('Turn off'), () => confirmView(t('Turn off two-factor authentication'), t('Signing in will ask only for the password. Recovery codes stop working.'), t('Turn off'), turnOff, 'danger-solid'), 'danger')));
+  }
+
+  function confirmView(title, text, label, run, cls = 'primary') {
+    fill(body, back(), h('div', { class: 'sub-title', text: title }), h('p', { class: 'muted', text }), passwordForm(label, run, cls));
+  }
+
+  async function startSetup(password) {
+    const r = await api('/api/2fa/setup', { method: 'POST', body: { password } });
+    if (!r.ok) return errText(r);
+    setupView(r.data);
+    return null;
+  }
+
+  function setupView(info) {
+    const code = h('input', {
+      class: 'field mono tfa-code', type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '7', placeholder: '123456',
+      onkeydown: (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); confirm(); } },
+    });
+    const err = h('div', { class: 'field-err', role: 'alert' });
+    let busy = false;
+    const confirm = safe(async () => {
+      if (busy) return;
+      if (!/^\d{6}$/.test(code.value.replace(/\s/g, ''))) { err.textContent = t('Enter the 6-digit code from the app'); code.focus(); return; }
+      busy = true;
+      ok.disabled = true;
+      try {
+        const r = await api('/api/2fa/enable', { method: 'POST', body: { code: code.value } });
+        if (!r.ok) {
+          if (r.data.code === 'expired') { toast(errText(r), 'err'); statusView(); return; }
+          err.textContent = errText(r);
+          code.select();
+          return;
+        }
+        st = { ...st, on: true, codes_left: r.data.codes.length };
+        codesView(r.data.codes, t('Two-factor authentication is on.'));
+      } finally { busy = false; ok.disabled = false; }
+    });
+    const ok = h('button', { class: 'btn primary', type: 'button', onclick: confirm }, t('Confirm'));
+    fill(body, back(),
+      h('ol', { class: 'tfa-steps' },
+        h('li', {}, t('Install an authenticator app on your phone: Google Authenticator, Microsoft Authenticator, Aegis, 2FAS or any other.')),
+        h('li', {}, t('In the app, add an account and scan this QR code:'),
+          h('div', { class: 'tfa-qr' },
+            info.qr ? h('div', { class: 'qr-box' }, qrSvg(info.qr, t('QR code for the authenticator app'))) : null,
+            h('div', { class: 'tfa-key' },
+              h('span', { class: 'muted', text: info.qr ? t('Cannot scan? Enter this key in the app:') : t('Enter this key in the app:') }),
+              h('code', { text: keyGroups(info.secret) }),
+              h('div', { class: 'tg-actions' },
+                h('button', { class: 'btn sm', type: 'button', onclick: safe(async () => { if (await copyText(info.secret)) toast(t('Copied')); }) }, icon('copy'), t('Copy key')),
+                coarse ? h('a', { class: 'btn sm', href: info.uri }, icon('external'), t('Open in the app')) : null)))),
+        h('li', {}, t('Enter the 6-digit code that the app shows for {0}:', `${info.issuer}: ${info.account}`),
+          h('div', { class: 'with-btn tfa-confirm' }, code, ok), err)));
+    if (!coarse) focusLater(code);
+  }
+
+  function codesView(codes, title) {
+    const text = recoveryText(codes, D.user, D.host);
+    const name = `vault-recovery-${D.user}.txt`;
+    fill(body,
+      h('div', { class: 'enc-saved' }, icon('check'), h('span', { text: title })),
+      h('p', { class: 'muted', text: t('Recovery codes. If you lose your phone, each of them works once instead of the code from the app:') }),
+      h('pre', { class: 'creds tfa-codes', text: codes.join('\n') }),
+      h('div', { class: 'tg-actions' },
+        h('button', { class: 'btn', type: 'button', onclick: safe(async () => { if (await copyText(text)) toast(t('Copied')); }) }, icon('copy'), t('Copy')),
+        h('button', { class: 'btn', type: 'button', onclick: () => saveText(text, name) }, icon('download'), t('Download'))),
+      h('div', { class: 'enc-warn' }, icon('shield'), h('span', { text: t('Save them now in a password manager or on paper: they are shown only once.') })),
+      h('button', { class: 'linkish tfa-back', type: 'button', onclick: statusView }, t('Done')));
+  }
+
+  async function newCodes(password) {
+    const r = await api('/api/2fa/codes', { method: 'POST', body: { password } });
+    if (!r.ok) return errText(r);
+    st = { ...st, codes_left: r.data.codes.length };
+    codesView(r.data.codes, t('New recovery codes are ready. The old ones no longer work.'));
+    return null;
+  }
+
+  async function turnOff(password) {
+    const r = await api('/api/2fa/disable', { method: 'POST', body: { password } });
+    if (!r.ok) return errText(r);
+    st = { ...st, on: false, codes_left: 0 };
+    toast(t('Two-factor authentication is off'));
+    statusView();
+    return null;
+  }
+
+  statusView();
 }
 
 // ========================================================= Telegram bot

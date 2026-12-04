@@ -10,6 +10,7 @@
   python3 vaultctl.py usermod [-p ПРАВА] [-d ПАПКА] ИМЯ
   python3 vaultctl.py passwd ИМЯ                    задать пароль (заодно завершает все сеансы)
   python3 vaultctl.py logout ИМЯ                    завершить все сеансы пользователя на сайте
+  python3 vaultctl.py 2fa-off ИМЯ                   отключить вход по коду из приложения (если потерян телефон)
   python3 vaultctl.py userdel ИМЯ
   python3 vaultctl.py shares                        публичные ссылки на файлы
   python3 vaultctl.py unshare ТОКЕН                 отключить ссылку
@@ -31,9 +32,11 @@
   useradd -p w -d inbox ivan только загрузка, и видит лишь папку files/inbox
 """
 import argparse
+import base64
 import getpass
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -41,6 +44,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from i18n import M, tr
 
@@ -233,6 +237,9 @@ MIGRATIONS = [
     ("users", "tg_dir", "TEXT"),       # куда бот складывает присланные файлы
     ("users", "tg_lang", "TEXT"),      # язык Telegram (en/ru) — для уведомлений бота
     ("shares", "last_ip", "TEXT"),     # откуда начали последнее скачивание (докачка — только оттуда)
+    ("users", "totp_secret", "TEXT"),  # ключ приложения-аутентификатора (base32); NULL — вход без кода
+    ("users", "totp_last", "INTEGER"), # номер последнего принятого 30-секундного шага: код не примут дважды
+    ("users", "totp_codes", "TEXT"),   # JSON-список sha256 запасных кодов (каждый — один раз)
 ]
 
 
@@ -392,6 +399,117 @@ def record_login(con, uid: int, ip: str) -> None:
 
 def known_ip(con, uid: int, ip: str) -> bool:
     return con.execute("SELECT 1 FROM known_ips WHERE uid = ? AND ip = ?", (uid, ip)).fetchone() is not None
+
+
+# ------------------------------------------------ вход по коду из приложения --
+# TOTP (RFC 6238): приложение (Google Authenticator, Aegis, 2FAS…) и сервер знают общий ключ
+# и каждые 30 секунд независимо получают из него и текущего времени один и тот же 6-значный код.
+
+TOTP_STEP = 30
+TOTP_DIGITS = 6
+RECOVERY_COUNT = 10
+RECOVERY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # без 0/o, 1/l/i — их легко спутать
+
+
+def totp_new_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode()
+
+
+def totp_code(secret: str, counter: int) -> str:
+    mac = hmac.new(base64.b32decode(secret), counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    n = int.from_bytes(mac[off:off + 4], "big") & 0x7FFFFFFF
+    return str(n % 10 ** TOTP_DIGITS).zfill(TOTP_DIGITS)
+
+
+def totp_match(secret: str, code: str, after=None, now=None):
+    """Номер шага, которому соответствует код (±30 секунд на расхождение часов), или None.
+    Шаги не новее after не принимаются — один код нельзя использовать дважды."""
+    code = re.sub(r"[\s-]", "", str(code))
+    if not re.fullmatch(r"\d{%d}" % TOTP_DIGITS, code):
+        return None
+    cur = int((time.time() if now is None else now) // TOTP_STEP)
+    for c in (cur, cur - 1, cur + 1):
+        if (after is None or c > after) and hmac.compare_digest(totp_code(secret, c), code):
+            return c
+    return None
+
+
+def totp_uri(secret: str, account: str, issuer: str) -> str:
+    """otpauth://-ссылка: её содержит QR-код, по ней же телефон открывает приложение."""
+    issuer = issuer.replace(":", " ").strip() or "vault"
+    return (f"otpauth://totp/{quote(issuer)}:{quote(account)}?secret={secret}&issuer={quote(issuer)}"
+            f"&algorithm=SHA1&digits={TOTP_DIGITS}&period={TOTP_STEP}")
+
+
+def recovery_norm(code: str) -> str:
+    return re.sub(r"[\s-]", "", str(code)).lower()
+
+
+def recovery_hash(code: str) -> str:
+    return hashlib.sha256(("vault-recovery:" + recovery_norm(code)).encode()).hexdigest()
+
+
+def new_recovery_codes() -> list:
+    return ["-".join("".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(4)) for _ in range(2))
+            for _ in range(RECOVERY_COUNT)]
+
+
+def totp_on(user) -> bool:
+    return bool(user["totp_secret"])
+
+
+def recovery_left(user) -> int:
+    try:
+        return len(json.loads(user["totp_codes"] or "[]"))
+    except ValueError:
+        return 0
+
+
+def totp_enable(con, uid: int, secret: str, counter: int) -> list:
+    """Включить вход по коду. Возвращает запасные коды — показать один раз (в базе только их хеши)."""
+    codes = new_recovery_codes()
+    con.execute("UPDATE users SET totp_secret = ?, totp_last = ?, totp_codes = ? WHERE id = ?",
+                (secret, counter, json.dumps([recovery_hash(c) for c in codes]), uid))
+    return codes
+
+
+def totp_new_codes(con, uid: int) -> list:
+    codes = new_recovery_codes()
+    con.execute("UPDATE users SET totp_codes = ? WHERE id = ? AND totp_secret IS NOT NULL",
+                (json.dumps([recovery_hash(c) for c in codes]), uid))
+    return codes
+
+
+def totp_disable(con, uid: int) -> None:
+    con.execute("UPDATE users SET totp_secret = NULL, totp_last = NULL, totp_codes = NULL WHERE id = ?", (uid,))
+
+
+def totp_check(con, uid: int, code: str, recovery: bool = True):
+    """Проверить код из приложения или запасной код. Возвращает "totp", "recovery" или None.
+    Принятый код сразу «гасится» в базе — повторно (и параллельно) его не примут."""
+    user = get_user_by_id(con, uid)
+    if user is None or not totp_on(user):
+        return None
+    counter = totp_match(user["totp_secret"], code, after=user["totp_last"])
+    if counter is not None:
+        n = con.execute("UPDATE users SET totp_last = ? WHERE id = ? AND totp_last IS ?",
+                        (counter, uid, user["totp_last"])).rowcount
+        return "totp" if n else None
+    norm = recovery_norm(code)
+    if not recovery or len(norm) != 8:
+        return None
+    try:
+        hashes = json.loads(user["totp_codes"] or "[]")
+    except ValueError:
+        return None
+    h = recovery_hash(norm)
+    if not any(hmac.compare_digest(h, x) for x in hashes):
+        return None
+    left = json.dumps([x for x in hashes if x != h])
+    n = con.execute("UPDATE users SET totp_codes = ? WHERE id = ? AND totp_codes IS ?",
+                    (left, uid, user["totp_codes"])).rowcount
+    return "recovery" if n else None
 
 
 # ---------------------------------------------------------------- сеансы --
@@ -726,13 +844,13 @@ def cmd_init(a) -> None:
 def cmd_users(_a) -> None:
     con = cli_db()
     rows = list_users(con)
-    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} {'TELEGRAM':<16} LAST LOGIN   (r скачать w загрузить d удалять s ссылки a админ)")
+    print(f"{'USER':<16} {'PERMS':<6} {'HOME':<20} {'2FA':<4} {'TELEGRAM':<16} LAST LOGIN   (r скачать w загрузить d удалять s ссылки a админ)")
     for u in rows:
         last = time.strftime("%Y-%m-%d %H:%M", time.localtime(u["last_login"])) if u["last_login"] else "never"
         if u["last_ip"]:
             last += f" from {u['last_ip']}"
         tg = ("@" + u["tg_name"] if u["tg_name"] else str(u["tg_id"])) if u["tg_id"] else "-"
-        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {tg:<16} {last}")
+        print(f"{u['name']:<16} {fmt_perms(u['perms']):<6} {'/' + u['home']:<20} {'on' if totp_on(u) else '-':<4} {tg:<16} {last}")
 
 
 def cmd_useradd(a) -> None:
@@ -816,6 +934,22 @@ def cmd_logout(a) -> None:
         die(f"нет такого пользователя: {a.name}")
     n = end_sessions(con, user["id"])
     print(f"{user['name']}: завершено сеансов на сайте: {n}")
+
+
+def cmd_2fa_off(a) -> None:
+    con = cli_db()
+    user = get_user(con, a.name.strip().lower())
+    if not user:
+        die(f"нет такого пользователя: {a.name}")
+    if not totp_on(user):
+        print(f"{user['name']}: вход по коду из приложения и так выключен.")
+        return
+    totp_disable(con, user["id"])
+    print(f"{user['name']}: вход по коду из приложения выключен, запасные коды больше не действуют.")
+    if "a" in user["perms"]:
+        print("Администратору нужно настроить его заново: сайт предложит это при следующем входе.")
+    else:
+        print("Включить снова: меню аккаунта на сайте → «Двухфакторный вход».")
 
 
 def cmd_tglink(a) -> None:
@@ -1043,6 +1177,9 @@ def main() -> None:
     p = sub.add_parser("logout", help="завершить все сеансы пользователя на сайте")
     p.add_argument("name")
     p.set_defaults(func=cmd_logout)
+    p = sub.add_parser("2fa-off", help="отключить вход по коду из приложения (потерян телефон)")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_2fa_off)
     p = sub.add_parser("tglink", help="ссылка для привязки Telegram-бота")
     p.add_argument("name")
     p.set_defaults(func=cmd_tglink)

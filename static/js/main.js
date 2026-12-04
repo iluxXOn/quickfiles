@@ -26,7 +26,9 @@ async function backToLogin(message) {
   enter(r.data);
 }
 
-onAuthLost(() => backToLogin(t('Session expired or was ended. Please log in again.')));
+onAuthLost((d) => backToLogin(d && d.code === '2fa_required'
+  ? t('Administrators now sign in with a code from an authenticator app. Log in to set it up.')
+  : t('Session expired or was ended. Please log in again.')));
 
 (async () => {
   applyTheme(getTheme());

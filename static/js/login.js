@@ -1,5 +1,5 @@
 // Экран входа в стиле терминала Linux: загрузка «системы», затем login: / Password:.
-import { h, api, sleep, fmtDateTime } from './util.js';
+import { h, api, sleep, fmtDateTime, qrSvg, keyGroups, recoveryText, copyText } from './util.js';
 import { t, tp, lang, setLang, LANGS } from './i18n.js';
 
 const term = document.getElementById('term');
@@ -23,17 +23,20 @@ const pause = (ms) => sleep(S.fast ? 0 : ms);
 function scrollDown() { window.scrollTo(0, document.documentElement.scrollHeight); }
 function focusInput() { if (S.active && !lineEl.hidden) input.focus({ preventScroll: true }); }
 
-function setSecret(on) {
+function setSecret(on, opts = {}) {
   input.type = on ? 'password' : 'text';
   input.classList.toggle('secret', on);
-  input.setAttribute('aria-label', on ? t('Password') : t('Login'));
+  input.setAttribute('aria-label', opts.aria || (on ? t('Password') : t('Login')));
+  input.setAttribute('inputmode', opts.inputmode || 'text');
+  input.setAttribute('autocomplete', opts.autocomplete || 'off');
   fakeCursor.hidden = !on;
 }
-function ask(label, secret = false) {
+/** opts: aria (подпись для экранного диктора), inputmode, autocomplete — для поля кода. */
+function ask(label, secret = false, opts = {}) {
   return new Promise((resolve) => {
     S.asking = { label, secret, resolve };
     promptEl.replaceChildren(sp(label));
-    setSecret(secret);
+    setSecret(secret, opts);
     input.value = '';
     lineEl.hidden = false;
     lineEl.classList.remove('busy');
@@ -122,6 +125,10 @@ export async function boot() {
   if (!me.data.authed) {
     println(sp('vaultOS 2.0 ', 'c-bold'), sp(`${me.data.host} tty1`, 'c-dim'));
     blank();
+    if (me.data.reason === '2fa_required') {
+      println(sp(t('Administrators now sign in with a code from an authenticator app. Log in to set it up.'), 'c-warn'));
+      blank();
+    }
     println(sp(t('Authorized access only.'), 'c-dim'));
     blank();
   }
@@ -129,7 +136,9 @@ export async function boot() {
   return me.data;
 }
 
-/** login: / Password: до успешного входа. */
+const lockWait = (sec) => (sec < 60 ? t('{0} s', sec) : t('{0} min', Math.ceil(sec / 60)));
+
+/** login: / Password: до успешного входа (и код из приложения, если он включён). */
 export async function loginLoop(host) {
   show();
   document.title = t('{0} login', host);
@@ -145,6 +154,10 @@ export async function loginLoop(host) {
     } catch (e) {
       println(sp(t('login: {0}', e.message), 'c-err'));
     }
+    if (r && r.ok && r.data.need) {
+      if (await secondStep(host, name.trim(), r.data)) return;
+      continue;
+    }
     if (r && r.ok) return;
     if (r && r.status === 401) {
       await sleep(Math.max(0, 900 - (performance.now() - t0)));
@@ -157,8 +170,7 @@ export async function loginLoop(host) {
       }
     } else if (r && r.status === 429) {
       blank();
-      const sec = r.data.retry_after || 60;
-      const wait = sec < 60 ? t('{0} s', sec) : t('{0} min', Math.ceil(sec / 60));
+      const wait = lockWait(r.data.retry_after || 60);
       println(sp(r.data.error === 'account_locked'
         ? t('Too many failed attempts for this account. Try again in {0}.', wait)
         : t('Too many failed login attempts. Try again in {0}.', wait), 'c-err'));
@@ -166,6 +178,113 @@ export async function loginLoop(host) {
       println(sp(t('login: server error {0}', r.status), 'c-err'));
     }
   }
+}
+
+// ------------------------------------------------ код из приложения --
+// Как PAM google-authenticator: после пароля — «Verification code:». Администратор без кода
+// сначала настраивает приложение: QR-код, ключ для ручного ввода, проверочный код, запасные коды.
+
+/** Второй шаг входа. true — вход выполнен, false — вернуться к login:. */
+async function secondStep(host, user, data) {
+  const setup = data.need === 'setup';
+  blank();
+  if (setup) showSetup(data);
+  else println(sp(t('Enter the 6-digit code from your authenticator app, or one of your recovery codes.'), 'c-dim'));
+  for (;;) {
+    const code = await ask(t('Verification code: '), false, {
+      aria: t('Verification code'), inputmode: setup ? 'numeric' : 'text', autocomplete: 'one-time-code',
+    });
+    if (code === null) { blank(); return false; }
+    if (!code.trim()) continue;
+    let r;
+    try {
+      r = await api('/api/login/code', { method: 'POST', body: { code: code.trim() } });
+    } catch (e) {
+      println(sp(t('login: {0}', e.message), 'c-err'));
+      continue;
+    }
+    if (r.ok) {
+      if (r.data.recovery_codes) await showRecoveryCodes(r.data.recovery_codes, user, host);
+      if (r.data.recovery_left != null) {
+        blank();
+        println(sp(t('You signed in with a recovery code. Recovery codes left: {0}.', r.data.recovery_left), 'c-warn'));
+        println(sp(t('Lost your phone? Set up the app on a new one: account menu → Two-factor authentication.'), 'c-dim'));
+      }
+      return true;
+    }
+    if (r.status === 401 && r.data.error === 'bad_code') {
+      await sleep(400);
+      println(t('Invalid code'));
+      if (setup) println(sp(t('Check that the time on your phone is set automatically, then enter the code the app shows now.'), 'c-dim'));
+      continue;
+    }
+    blank();
+    if (r.status === 401) {
+      println(sp(r.data.too_many ? t('Too many wrong codes. Log in again.') : t('Too much time has passed. Log in again.'), 'c-err'));
+    } else if (r.status === 429) {
+      const wait = lockWait(r.data.retry_after || 60);
+      println(sp(r.data.error === 'account_locked'
+        ? t('Too many wrong codes for this account. Try again in {0}.', wait)
+        : t('Too many failed login attempts. Try again in {0}.', wait), 'c-err'));
+      if (r.data.error === 'account_locked') continue;
+    } else {
+      println(sp(t('login: server error {0}', r.status), 'c-err'));
+      continue;
+    }
+    blank();
+    return false;
+  }
+}
+
+const touch = window.matchMedia('(pointer: coarse)').matches;
+const termBtn = (label, onclick) => h('button', {
+  type: 'button', class: 'term-btn', onclick: (e) => { e.stopPropagation(); onclick(e); focusInput(); },
+}, label);
+async function copied(btn, text) {
+  if (!(await copyText(text))) return;
+  const old = btn.textContent;
+  btn.textContent = t('Copied');
+  setTimeout(() => { btn.textContent = old; }, 1500);
+}
+
+function showSetup(data) {
+  println(sp('[ '), sp('WARN', 'c-warn'), sp(' ] '), sp(t('Administrators sign in with a code from an authenticator app. Set it up now — it takes a minute.'), 'c-warn'));
+  blank();
+  println(t(' 1. Install an authenticator app on your phone: Google Authenticator, Microsoft Authenticator, Aegis, 2FAS or any other.'));
+  println(t(' 2. In the app, add an account and scan this QR code:'));
+  if (data.qr) println(h('span', { class: 'qr-box' }, qrSvg(data.qr, t('QR code for the authenticator app'))));
+  const key = keyGroups(data.secret);
+  println('    ', sp(data.qr ? t('Cannot scan? Enter this key in the app:') : t('Enter this key in the app:'), 'c-dim'), ' ', sp(key, 'c-bold'), ' ',
+    termBtn(t('Copy'), (e) => copied(e.currentTarget, data.secret)));
+  if (touch) {
+    println('    ', sp(t('On this phone?'), 'c-dim'), ' ',
+      h('a', { class: 'term-link', href: data.uri, onclick: (e) => e.stopPropagation() }, t('Open in the authenticator app')));
+  }
+  println(t(' 3. Enter the 6-digit code that the app shows for {0}.', `${data.issuer}: ${data.account}`));
+  scrollDown();
+}
+
+async function showRecoveryCodes(codes, user, host) {
+  blank();
+  println(sp('[  '), sp('OK', 'c-ok'), sp('  ] '), t('Two-factor authentication is on.'));
+  blank();
+  println(t('Recovery codes. If you lose your phone, each of them works once instead of the code from the app:'));
+  for (let i = 0; i < codes.length; i += 2) println('    ', sp(codes[i], 'c-bold'), '    ', sp(codes[i + 1] || '', 'c-bold'));
+  const text = recoveryText(codes, user, host);
+  println('    ', termBtn(t('Copy'), (e) => copied(e.currentTarget, text)), ' ',
+    termBtn(t('Download'), () => saveFile(text, `vault-recovery-${user}.txt`)));
+  println(sp(t('Save them now in a password manager or on paper: they are shown only once.'), 'c-warn'));
+  blank();
+  await ask(t('Saved? Press Enter to continue.'));
+}
+
+function saveFile(text, name) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  const a = h('a', { href: url, download: name, hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 /** Короткое приветствие перед переходом в файловый менеджер. */
