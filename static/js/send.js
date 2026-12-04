@@ -197,7 +197,7 @@ async function start() {
         retries = 0;
       } catch (e) {
         if (e.status === 409 && e.data && typeof e.data.offset === 'number') { offset = e.data.offset; continue; }
-        const transient = e.retry || (e.status >= 500 && e.status !== 507);
+        const transient = e.retry || e.status === 429 || (e.status >= 500 && e.status !== 507);
         if (transient && retries < 6) {
           retries++;
           row.st.textContent = t('Connection problem, retry {0}/6…', retries);

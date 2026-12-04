@@ -170,6 +170,12 @@ RU = {
     "The file cannot be decrypted: the encryption key is missing or wrong, or the file is damaged":
         "Файл не расшифровать: ключ шифрования потерян или не тот, либо файл повреждён",
     "The encryption key is not loaded": "Ключ шифрования не загружен",
+    "The server is busy, try again in a minute": "Сервер занят, попробуйте через минуту",
+    "Session not found": "Сеанс не найден",
+    "Too many downloads at once": "Слишком много скачиваний одновременно",
+    "ERROR: too many downloads are running at the same time.": "ОШИБКА: одновременно идёт слишком много скачиваний.",
+    "Wait until the other downloads finish and try again.": "Дождитесь, пока закончатся другие скачивания, и попробуйте снова.",
+    "Too many uploads at once from your address": "С вашего адреса идёт слишком много загрузок одновременно",
     # передачи
     "Invalid size limit": "Неверный лимит размера",
     "Transfer not found": "Передача не найдена",

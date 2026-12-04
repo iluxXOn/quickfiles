@@ -8,7 +8,8 @@
   python3 vaultctl.py users                         список пользователей
   python3 vaultctl.py useradd [-p ПРАВА] [-d ПАПКА] ИМЯ
   python3 vaultctl.py usermod [-p ПРАВА] [-d ПАПКА] ИМЯ
-  python3 vaultctl.py passwd ИМЯ                    задать пароль (например, если забыли)
+  python3 vaultctl.py passwd ИМЯ                    задать пароль (заодно завершает все сеансы)
+  python3 vaultctl.py logout ИМЯ                    завершить все сеансы пользователя на сайте
   python3 vaultctl.py userdel ИМЯ
   python3 vaultctl.py shares                        публичные ссылки на файлы
   python3 vaultctl.py unshare ТОКЕН                 отключить ссылку
@@ -206,6 +207,23 @@ CREATE TABLE IF NOT EXISTS transfers (        -- «передачи»: гост�
     downloads   INTEGER NOT NULL DEFAULT 0,
     notified    INTEGER NOT NULL DEFAULT 0    -- бот уже сообщил администратору
 );
+CREATE TABLE IF NOT EXISTS sessions (         -- входы на сайт: «Выйти» и «Завершить сеанс» действуют сразу
+    id       TEXT    PRIMARY KEY,             -- sha256 токена из cookie (сам токен не хранится)
+    pid      TEXT    NOT NULL UNIQUE,         -- короткий id для списка сеансов
+    uid      INTEGER NOT NULL,
+    created  INTEGER NOT NULL,
+    seen     INTEGER NOT NULL,                -- последняя активность
+    ip       TEXT,                            -- последний адрес
+    agent    TEXT,                            -- браузер и система, кратко
+    prev     TEXT                             -- предыдущий вход «время|ip» — для приветствия
+);
+CREATE INDEX IF NOT EXISTS sessions_uid ON sessions (uid);
+CREATE TABLE IF NOT EXISTS known_ips (        -- адреса, с которых пользователь уже входил
+    uid   INTEGER NOT NULL,
+    ip    TEXT    NOT NULL,
+    last  INTEGER NOT NULL,
+    PRIMARY KEY (uid, ip)
+);
 """
 
 # колонки, добавленные в новых версиях: (таблица, колонка, тип)
@@ -214,6 +232,7 @@ MIGRATIONS = [
     ("users", "tg_name", "TEXT"),      # @username для отображения
     ("users", "tg_dir", "TEXT"),       # куда бот складывает присланные файлы
     ("users", "tg_lang", "TEXT"),      # язык Telegram (en/ru) — для уведомлений бота
+    ("shares", "last_ip", "TEXT"),     # откуда начали последнее скачивание (докачка — только оттуда)
 ]
 
 
@@ -273,7 +292,8 @@ def create_user(con, name: str, password: str, perms: str = "r", home: str = "")
     return get_user(con, name)
 
 
-def update_user(con, name: str, *, perms=None, home=None, password=None):
+def update_user(con, name: str, *, perms=None, home=None, password=None, keep_session=None):
+    """Смена пароля завершает все сеансы пользователя, кроме keep_session (id текущего сеанса)."""
     user = get_user(con, check_username(name))
     if not user:
         raise ValueError(M("No such user: “{0}”", name))
@@ -291,6 +311,7 @@ def update_user(con, name: str, *, perms=None, home=None, password=None):
         con.execute("UPDATE users SET home = ? WHERE id = ?", (home, user["id"]))
     if password is not None:
         con.execute("UPDATE users SET pw = ?, ver = ver + 1 WHERE id = ?", (hash_password(password), user["id"]))
+        end_sessions(con, user["id"], keep=keep_session)
     return get_user(con, user["name"])
 
 
@@ -302,6 +323,8 @@ def delete_user(con, name: str) -> None:
         raise ValueError("Cannot delete the last administrator")
     con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
     con.execute("DELETE FROM shares WHERE uid = ?", (user["id"],))  # его ссылки перестают работать
+    end_sessions(con, user["id"])
+    con.execute("DELETE FROM known_ips WHERE uid = ?", (user["id"],))
 
 
 def meta_get(con, key: str, default=None):
@@ -360,7 +383,67 @@ def bot_username(con):
 
 
 def record_login(con, uid: int, ip: str) -> None:
-    con.execute("UPDATE users SET last_login = ?, last_ip = ? WHERE id = ?", (int(time.time()), ip, uid))
+    now = int(time.time())
+    con.execute("UPDATE users SET last_login = ?, last_ip = ? WHERE id = ?", (now, ip, uid))
+    con.execute("INSERT INTO known_ips (uid, ip, last) VALUES (?, ?, ?) "
+                "ON CONFLICT (uid, ip) DO UPDATE SET last = excluded.last", (uid, ip, now))
+    con.execute("DELETE FROM known_ips WHERE last < ?", (now - KNOWN_IP_DAYS * 86400,))
+
+
+def known_ip(con, uid: int, ip: str) -> bool:
+    return con.execute("SELECT 1 FROM known_ips WHERE uid = ? AND ip = ?", (uid, ip)).fetchone() is not None
+
+
+# ---------------------------------------------------------------- сеансы --
+# В cookie лежит случайный токен, в базе — его хеш. Выход удаляет запись, и украденная
+# cookie сразу перестаёт работать. Смена пароля завершает все остальные сеансы.
+
+SESSION_MAX_DAYS = 30   # даже активный сеанс живёт не дольше
+KNOWN_IP_DAYS = 90
+
+
+def session_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def create_session(con, uid: int, ip: str, agent: str, prev=None) -> str:
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    con.execute("INSERT INTO sessions (id, pid, uid, created, seen, ip, agent, prev) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_hash(token), secrets.token_hex(8), uid, now, now, ip, agent[:80], prev))
+    return token
+
+
+def get_session(con, token: str, idle_seconds: int):
+    """Действующий сеанс по токену из cookie или None."""
+    row = con.execute("SELECT * FROM sessions WHERE id = ?", (session_hash(token),)).fetchone()
+    now = int(time.time())
+    if row is None or now - row["seen"] > idle_seconds or now - row["created"] > SESSION_MAX_DAYS * 86400:
+        return None
+    return row
+
+
+def touch_session(con, sid: str, ip: str) -> None:
+    con.execute("UPDATE sessions SET seen = ?, ip = ? WHERE id = ?", (int(time.time()), ip, sid))
+
+
+def list_sessions(con, uid: int):
+    return con.execute("SELECT * FROM sessions WHERE uid = ? ORDER BY seen DESC", (uid,)).fetchall()
+
+
+def end_session(con, sid: str) -> None:
+    con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+
+
+def end_sessions(con, uid: int, keep=None) -> int:
+    """Завершить все сеансы пользователя (кроме keep). Возвращает, сколько завершено."""
+    return con.execute("DELETE FROM sessions WHERE uid = ? AND id IS NOT ?", (uid, keep)).rowcount
+
+
+def prune_sessions(con, idle_seconds: int) -> None:
+    now = int(time.time())
+    con.execute("DELETE FROM sessions WHERE seen < ? OR created < ?",
+                (now - idle_seconds, now - SESSION_MAX_DAYS * 86400))
 
 
 # ------------------------------------------------------- публичные ссылки --
@@ -726,6 +809,15 @@ def cmd_unshare(a) -> None:
     print("Ссылка отключена.")
 
 
+def cmd_logout(a) -> None:
+    con = cli_db()
+    user = get_user(con, a.name.strip().lower())
+    if not user:
+        die(f"нет такого пользователя: {a.name}")
+    n = end_sessions(con, user["id"])
+    print(f"{user['name']}: завершено сеансов на сайте: {n}")
+
+
 def cmd_tglink(a) -> None:
     con = cli_db()
     user = get_user(con, a.name.lower())
@@ -948,6 +1040,9 @@ def main() -> None:
     p.add_argument("token")
     p.set_defaults(func=cmd_unshare)
 
+    p = sub.add_parser("logout", help="завершить все сеансы пользователя на сайте")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_logout)
     p = sub.add_parser("tglink", help="ссылка для привязки Telegram-бота")
     p.add_argument("name")
     p.set_defaults(func=cmd_tglink)

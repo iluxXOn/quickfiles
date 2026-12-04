@@ -1,5 +1,25 @@
 # Для варианта без Docker: /etc/caddy/Caddyfile  (замените домен на свой)
+# Медленные «зависшие» соединения не держат сервер: заголовки запроса — за 15 секунд.
+{
+	servers {
+		timeouts {
+			read_header 15s
+			idle 5m
+		}
+	}
+}
+
 files.example.com {
+	# Тело запроса: куски загрузки — до 64 МиБ, всё остальное — до 1 МБ.
+	@chunks path /api/upload/* /api/u/*
+	request_body @chunks {
+		max_size 65MiB
+	}
+	@small not path /api/upload/* /api/u/*
+	request_body @small {
+		max_size 1MB
+	}
+
 	@compressible path / /static/* /api/*
 	encode @compressible zstd gzip
 	header {

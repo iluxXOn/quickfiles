@@ -1,6 +1,26 @@
 # Caddy сам получает и продлевает HTTPS-сертификат Let's Encrypt для {$DOMAIN}.
 # Если DOMAIN=:80 — работает по обычному HTTP (без шифрования).
+# Медленные «зависшие» соединения не держат сервер: заголовки запроса — за 15 секунд.
+{
+	servers {
+		timeouts {
+			read_header 15s
+			idle 5m
+		}
+	}
+}
+
 {$DOMAIN} {
+	# Тело запроса: куски загрузки — до 64 МиБ, всё остальное — до 1 МБ.
+	@chunks path /api/upload/* /api/u/*
+	request_body @chunks {
+		max_size 65MiB
+	}
+	@small not path /api/upload/* /api/u/*
+	request_body @small {
+		max_size 1MB
+	}
+
 	@compressible path / /static/* /api/*
 	encode @compressible zstd gzip
 

@@ -563,6 +563,7 @@ function openAccountMenu(anchor) {
     '-',
     { icon: 'key', label: t('Change password'), run: safe(changeOwnPassword) },
     { icon: 'send', label: t('Telegram bot'), run: safe(telegramDialog) },
+    { icon: 'terminal', label: t('Sessions'), run: safe(sessionsDialog) },
     isAdmin() ? { icon: 'shield', label: t('Encryption'), run: safe(encryptionDialog) } : null,
     ...THEMES.map((th) => ({ icon: th === theme ? 'check' : 'palette', checked: th === theme, label: t('Theme: {0}', THEME_NAMES[th] || th), run: () => applyTheme(th) })),
     '-',
@@ -1481,6 +1482,64 @@ function saveText(text, name) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// ============================================================== sessions
+// Где выполнен вход. Чужой сеанс можно завершить сразу — его cookie перестаёт работать.
+async function sessionsDialog() {
+  const body = h('div', { class: 'enc-body' });
+  const list = h('div', { class: 'share-list' });
+  let endOthers = null;
+  const d = dialog({
+    title: t('Sessions'),
+    wide: true,
+    autofocus: false,
+    body: [body],
+    actions: [{ label: t('Close'), value: null }],
+  });
+  const actions = d.form.querySelector('.modal-actions');
+
+  async function load() {
+    const r = await api('/api/sessions');
+    if (!r.ok) { fill(body, h('p', { class: 'field-err', text: errText(r) })); return; }
+    const rows = r.data.sessions;
+    const others = rows.filter((x) => !x.current).length;
+    const now = Date.now() / 1000;
+    fill(list, rows.map((x) => h('div', { class: 'share-item sess-item' + (x.current ? ' current' : '') },
+      h('div', { class: 'share-info' },
+        h('div', { class: 'sess-title' },
+          h('b', { text: x.agent || t('Unknown device') }),
+          x.current ? h('span', { class: 'badge', text: t('this device') }) : null),
+        h('span', { class: 'muted', text: [
+          x.ip || '',
+          now - x.seen < 120 ? t('active now') : t('active {0}', fmtDateTime(x.seen)),
+          t('signed in {0}', fmtDateTime(x.created)),
+        ].filter(Boolean).join(' · ') })),
+      x.current ? null : h('button', {
+        class: 'btn danger sm', type: 'button',
+        onclick: safe(async () => {
+          const e = await api(`/api/sessions/${encodeURIComponent(x.id)}`, { method: 'DELETE' });
+          if (!e.ok) { toast(errText(e), 'err'); return; }
+          toast(t('Session ended'));
+          load();
+        }),
+      }, t('End')))));
+    fill(body,
+      h('p', { class: 'muted', text: t('Devices where you are signed in. If you do not recognise one, end it and change your password.') }),
+      list);
+    if (endOthers) endOthers.remove();
+    endOthers = others ? h('button', {
+      class: 'btn danger', type: 'button',
+      onclick: safe(async () => {
+        const e = await api('/api/sessions/end-others', { method: 'POST' });
+        if (!e.ok) { toast(errText(e), 'err'); return; }
+        toast(t('Ended {0}', tp(e.data.ended, 'session')));
+        load();
+      }),
+    }, t('End all other sessions')) : null;
+    if (endOthers) actions.prepend(endOthers);
+  }
+  await load();
 }
 
 async function logout() {

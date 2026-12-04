@@ -158,7 +158,10 @@ export async function loginLoop(host) {
     } else if (r && r.status === 429) {
       blank();
       const sec = r.data.retry_after || 60;
-      println(sp(t('Too many failed login attempts. Try again in {0}.', sec < 60 ? t('{0} s', sec) : t('{0} min', Math.ceil(sec / 60))), 'c-err'));
+      const wait = sec < 60 ? t('{0} s', sec) : t('{0} min', Math.ceil(sec / 60));
+      println(sp(r.data.error === 'account_locked'
+        ? t('Too many failed attempts for this account. Try again in {0}.', wait)
+        : t('Too many failed login attempts. Try again in {0}.', wait), 'c-err'));
     } else if (r) {
       println(sp(t('login: server error {0}', r.status), 'c-err'));
     }

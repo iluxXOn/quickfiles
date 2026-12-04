@@ -9,7 +9,9 @@ import fnmatch
 import hashlib
 import hmac
 import html
+import ipaddress
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -26,6 +28,7 @@ from urllib.parse import quote, urlparse
 
 from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory, session
 from werkzeug.datastructures import ContentRange
+from werkzeug.wsgi import ClosingIterator
 from werkzeug.http import is_resource_modified
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -213,6 +216,9 @@ def security_headers(resp):
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    # чужой сайт не получит ссылку на наше окно и не вставит наши файлы к себе (<img>, <script>)
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     if request.path.startswith(("/api/", "/dl")):
         resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -256,10 +262,147 @@ class LoginLimiter:
         with self._lock:
             self._state.pop(ip, None)
 
+    def refund(self, ip: str) -> None:
+        """Вернуть попытку: запрос отклонён до проверки пароля."""
+        with self._lock:
+            st = self._state.get(ip)
+            if st and st[0] > 0:
+                st[0] -= 1
+
+
+class AccountThrottle:
+    """Подбор пароля к одному аккаунту с разных адресов (блокировка по IP тут не помогает).
+    После free неудачных попыток за window секунд — не чаще одной попытки в gap секунд.
+    С адресов, откуда пользователь уже входил, ограничения нет: хозяина аккаунта так не заблокировать."""
+
+    def __init__(self, free: int = 10, window: int = 3600, gap: int = 10):
+        self.free, self.window, self.gap = free, window, gap
+        self._lock = threading.Lock()
+        self._state = {}  # имя -> [неудачи, время последней неудачи, время последней попытки]
+
+    def wait(self, name: str) -> int:
+        """0 — можно проверять пароль (попытка занята), иначе — сколько секунд подождать."""
+        now = time.monotonic()
+        with self._lock:
+            st = self._state.get(name)
+            if st is None or now - st[1] > self.window or st[0] < self.free:
+                return 0
+            left = self.gap - (now - st[2])
+            if left > 0:
+                return math.ceil(left)
+            st[2] = now
+            return 0
+
+    def failed(self, name: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._state) > 10000:
+                self._state = {k: v for k, v in self._state.items() if now - v[1] < self.window}
+            st = self._state.get(name)
+            if st is None or now - st[1] > self.window:
+                st = self._state[name] = [0, now, now]
+            st[0] += 1
+            st[1] = st[2] = now   # пауза отсчитывается от последней неудачной попытки
+
+    def success(self, name: str) -> None:
+        with self._lock:
+            self._state.pop(name, None)
+
+
+class Slots:
+    """Сколько тяжёлых запросов по публичным ссылкам идёт одновременно (с одного адреса и всего).
+    Каждое скачивание занимает поток сервера, и без лимита пара десятков медленных скачиваний
+    по одной ссылке заняла бы их все — сайт перестал бы отвечать."""
+
+    def __init__(self, per_ip: int, total: int):
+        self.per_ip, self.total = per_ip, total
+        self._lock = threading.Lock()
+        self._by_ip = {}
+        self._used = 0
+
+    def take(self, ip: str) -> bool:
+        with self._lock:
+            if self._used >= self.total or self._by_ip.get(ip, 0) >= self.per_ip:
+                return False
+            self._used += 1
+            self._by_ip[ip] = self._by_ip.get(ip, 0) + 1
+            return True
+
+    def release(self, ip: str) -> None:
+        with self._lock:
+            self._used -= 1
+            n = self._by_ip.get(ip, 0) - 1
+            if n > 0:
+                self._by_ip[ip] = n
+            else:
+                self._by_ip.pop(ip, None)
+
 
 limiter = LoginLimiter(MAX_FAILS, LOCK_SECONDS)
 bad_links = LoginLimiter(30, 15 * 60)  # перебор токенов публичных ссылок
-hash_slots = threading.BoundedSemaphore(2)  # не больше двух scrypt одновременно
+accounts = AccountThrottle()
+public_downloads = Slots(per_ip=3, total=10)   # скачивания по ссылкам /s/ и /t/ (у gunicorn 32 потока)
+guest_uploads = Slots(per_ip=3, total=6)       # куски файлов от гостей по ссылкам передач
+_hash_slots = threading.BoundedSemaphore(2)    # не больше двух scrypt одновременно
+
+
+class hash_slot:
+    """Очередь на проверку пароля. Если ждать слишком долго — сервер перегружен, отвечаем 503,
+    а не держим поток."""
+
+    def __enter__(self):
+        if not _hash_slots.acquire(timeout=15):
+            raise HttpError(503, "The server is busy, try again in a minute")
+
+    def __exit__(self, *exc):
+        _hash_slots.release()
+
+
+def same_net(a, b) -> bool:
+    """Тот же адрес. Для IPv6 — та же сеть /64: телефон меняет последние цифры адреса сам."""
+    if not a or not b:
+        return False
+    try:
+        x, y = ipaddress.ip_address(a), ipaddress.ip_address(b)
+    except ValueError:
+        return a == b
+    if x.version != y.version:
+        return False
+    return (int(x) >> 64) == (int(y) >> 64) if x.version == 6 else x == y
+
+
+def limit_concurrency(slots: Slots, busy):
+    """Декоратор: не больше slots одновременных запросов; лишним — busy() (ответ 429).
+    Место освобождается, когда ответ отдан целиком или соединение оборвалось."""
+    def deco(view):
+        @wraps(view)
+        def wrapper(*args, **kwargs):
+            if request.method not in ("GET", "PUT"):
+                return view(*args, **kwargs)
+            ip = client_ip()
+            if not slots.take(ip):
+                log.warning("too many parallel requests ip=%s path=%s", ip, request.path[:40])
+                drain_body()
+                return busy()
+            try:
+                resp = app.make_response(view(*args, **kwargs))
+            except BaseException:
+                slots.release(ip)
+                raise
+            released = False
+
+            def done():
+                nonlocal released
+                if not released:
+                    released = True
+                    slots.release(ip)
+            # Файл отдаётся потоком (direct_passthrough): сервер закрывает сам поток, а не ответ,
+            # поэтому освобождаем место и при закрытии потока, и при закрытии ответа — что раньше.
+            resp.response = ClosingIterator(resp.response, done)
+            resp.call_on_close(done)
+            return resp
+        return wrapper
+    return deco
 
 
 # ------------------------------------------------------ пользователи/сессии --
@@ -277,16 +420,46 @@ def _close_db(_exc):
         con.close()
 
 
+SESSION_IDLE = int(SESSION_HOURS * 3600)
+
+
+def current_session():
+    """Сеанс из базы по токену в cookie. Выход или «Завершить сеанс» удаляет запись — cookie гаснет сразу."""
+    if "sess" not in g:
+        g.sess = None
+        token = session.get("sid")
+        if isinstance(token, str) and 20 <= len(token) <= 100:
+            row = core.get_session(db(), token, SESSION_IDLE)
+            if row is not None:
+                ip = client_ip()
+                if time.time() - row["seen"] >= 60 or row["ip"] != ip:
+                    core.touch_session(db(), row["id"], ip)
+                g.sess = row
+    return g.sess
+
+
 def current_user():
     if "user" not in g:
-        user = None
-        uid, ver = session.get("uid"), session.get("ver")
-        if isinstance(uid, int):
-            row = core.get_user_by_id(db(), uid)
-            if row is not None and row["ver"] == ver:
-                user = row
-        g.user = user
+        sess = current_session()
+        g.user = core.get_user_by_id(db(), sess["uid"]) if sess is not None else None
     return g.user
+
+
+BROWSERS = (("YaBrowser/", "Yandex Browser"), ("Edg/", "Edge"), ("EdgA/", "Edge"), ("EdgiOS/", "Edge"),
+            ("OPR/", "Opera"), ("SamsungBrowser/", "Samsung Internet"), ("Firefox/", "Firefox"),
+            ("FxiOS/", "Firefox"), ("CriOS/", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"),
+            ("curl/", "curl"), ("Wget/", "wget"))
+SYSTEMS = (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"),
+           ("Mac OS X", "macOS"), ("Macintosh", "macOS"), ("CrOS", "ChromeOS"), ("Linux", "Linux"))
+
+
+def short_agent(ua: str) -> str:
+    """«Firefox · Windows» — чтобы в списке сеансов было понятно, что за устройство."""
+    ua = ua or ""
+    browser = next((name for key, name in BROWSERS if key in ua), "")
+    system = next((name for key, name in SYSTEMS if key in ua), "")
+    text = " · ".join(x for x in (browser, system) if x)
+    return text or "".join(c for c in ua[:40] if c.isprintable())
 
 
 def has(user, perm: str) -> bool:
@@ -372,8 +545,12 @@ def me():
     data = {"authed": user is not None, "host": HOST}
     if user is None:
         return jsonify(data)
+    prev = None
+    if g.sess["prev"]:
+        ts, _, ip = g.sess["prev"].partition("|")
+        prev = [int(ts), ip or None] if ts.isdigit() else None
     data.update(user=user["name"], perms=core.fmt_perms(user["perms"]), home=user["home"],
-                prev_login=session.get("prev"), session_hours=SESSION_HOURS)
+                prev_login=prev, session_hours=SESSION_HOURS)
     try:
         root = get_root()
         files = dirs = total = 0
@@ -409,26 +586,76 @@ def login():
     if not isinstance(password, str) or len(password) > 1024:
         password = ""
     user = core.get_user(db(), name) if core.USERNAME_RE.match(name) else None
-    with hash_slots:
+    if user is None or not core.known_ip(db(), user["id"], ip):
+        wait = accounts.wait(name)
+        if wait:
+            limiter.refund(ip)
+            log.warning("login throttled (many failures for this account) user=%s ip=%s", name[:32], ip)
+            return jsonify(error="account_locked", retry_after=wait), 429
+    with hash_slot():
         ok = core.verify_password(password, user["pw"] if user else DUMMY_HASH) and user is not None
     if not ok:
+        accounts.failed(name)
         log.warning("login failed user=%s ip=%s", name[:32], ip)
         time.sleep(0.3)
         return jsonify(error="denied", attempts_left=limiter.remaining(ip)), 401
     limiter.success(ip)
+    accounts.success(name)
+    con = db()
+    core.prune_sessions(con, SESSION_IDLE)
+    prev = f"{user['last_login']}|{user['last_ip'] or ''}" if user["last_login"] else None
+    token = core.create_session(con, user["id"], ip, short_agent(request.headers.get("User-Agent", "")), prev)
     session.clear()
     session.permanent = True
-    session.update(uid=user["id"], ver=user["ver"],
-                   prev=[user["last_login"], user["last_ip"]] if user["last_login"] else None)
-    core.record_login(db(), user["id"], ip)
+    session["sid"] = token
+    core.record_login(con, user["id"], ip)
     log.info("login ok user=%s ip=%s", user["name"], ip)
     return jsonify(ok=True, user=user["name"], host=HOST)
 
 
 @app.post("/api/logout")
 def logout():
+    sess = current_session()
+    if sess is not None:
+        core.end_session(db(), sess["id"])
     session.clear()
     return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- сеансы --
+
+def session_json(row) -> dict:
+    return {"id": row["pid"], "created": row["created"], "seen": row["seen"], "ip": row["ip"],
+            "agent": row["agent"], "current": row["id"] == g.sess["id"]}
+
+
+@app.get("/api/sessions")
+@need()
+def api_sessions():
+    rows = [r for r in core.list_sessions(db(), g.user["id"])
+            if time.time() - r["seen"] <= SESSION_IDLE]
+    return jsonify(sessions=[session_json(r) for r in rows])
+
+
+@app.delete("/api/sessions/<pid>")
+@need()
+def api_session_end(pid):
+    row = next((r for r in core.list_sessions(db(), g.user["id"]) if r["pid"] == pid), None)
+    if row is None:
+        raise HttpError(404, "Session not found")
+    core.end_session(db(), row["id"])
+    log.info("session end user=%s ip=%s (%s)", g.user["name"], row["ip"], "current" if row["id"] == g.sess["id"] else "other")
+    if row["id"] == g.sess["id"]:
+        session.clear()
+    return jsonify(ok=True)
+
+
+@app.post("/api/sessions/end-others")
+@need()
+def api_sessions_end_others():
+    n = core.end_sessions(db(), g.user["id"], keep=g.sess["id"])
+    log.info("sessions end-others user=%s count=%d", g.user["name"], n)
+    return jsonify(ok=True, ended=n)
 
 
 @app.post("/api/passwd")
@@ -445,16 +672,16 @@ def api_passwd():
         wait = limiter.begin(ip)
         if wait:
             raise HttpError(429, "Too many attempts, try again later", retry_after=wait)
-        with hash_slots:
+        with hash_slot():
             if not core.verify_password(str(payload.get("current", "")), me_["pw"]):
                 raise HttpError(403, "The current password is wrong")
         limiter.success(ip)
     try:
-        user = core.update_user(db(), target, password=str(payload.get("new", "")))
+        # остальные сеансы пользователя завершаются; свой текущий — нет
+        core.update_user(db(), target, password=str(payload.get("new", "")),
+                         keep_session=g.sess["id"] if target == me_["name"] else None)
     except ValueError as e:
         raise HttpError(400, e.args[0] if e.args else str(e))
-    if target == me_["name"]:
-        session["ver"] = user["ver"]  # себя не разлогиниваем
     log.info("passwd by=%s user=%s", me_["name"], target)
     return jsonify(ok=True)
 
@@ -979,12 +1206,10 @@ def api_usermod(name):
     if not fields:
         raise HttpError(400, "Nothing to change")
     try:
-        user = core.update_user(db(), name, **fields)
+        user = core.update_user(db(), name, **fields, keep_session=g.sess["id"])
     except ValueError as e:
         raise HttpError(400, e.args[0] if e.args else str(e))
     ensure_home(user["home"])
-    if user["id"] == g.user["id"] and "password" in fields:
-        session["ver"] = user["ver"]
     log.info("usermod by=%s user=%s fields=%s", g.user["name"], user["name"], ",".join(fields))
     return jsonify(user=user_json(user))
 
@@ -1103,6 +1328,17 @@ def gone_page(status: int = 410) -> Response:
         f'<p class="dim">{html.escape(tr("Ask the person who sent it to share the file again.", lang))}</p>'))
 
 
+def busy_page() -> Response:
+    """Слишком много скачиваний одновременно с этого адреса (или всего на сервере)."""
+    lang = req_lang()
+    resp = share_page(429, tr("Too many downloads at once", lang), (
+        f'<p class="cmd"><span class="p">$</span> wget {html.escape(request.url)}</p>'
+        f'<p class="err">{html.escape(tr("ERROR: too many downloads are running at the same time.", lang))}</p>'
+        f'<p class="dim">{html.escape(tr("Wait until the other downloads finish and try again.", lang))}</p>'))
+    resp.headers["Retry-After"] = "30"
+    return resp
+
+
 def resolve_storage(path: str, root: Path) -> Path:
     try:
         real = FILES_DIR.joinpath(*split_rel(path)).resolve(strict=True)
@@ -1114,6 +1350,7 @@ def resolve_storage(path: str, root: Path) -> Path:
 
 
 @app.route("/s/<token>", methods=["GET", "HEAD"])
+@limit_concurrency(public_downloads, busy_page)
 def public_share(token):
     ip = client_ip()
     if bad_links.blocked(ip):
@@ -1148,15 +1385,19 @@ def public_share(token):
 
     limit, used, last = share["max_downloads"], share["downloads"], share["last_download"]
     available = limit is None or used < limit
-    resuming_ok = bool(last) and now - last < RESUME_WINDOW and (limit is None or used <= limit)
-    if request.method == "GET" and not range_continues():
+    # Докачка (Range не с нуля) не считается новым скачиванием — но только в течение RESUME_WINDOW
+    # после начала скачивания и с того же адреса. Иначе по ссылке с лимитом можно было бы
+    # качать сколько угодно, просто начиная с первого байта.
+    continuing = (range_continues() and bool(last) and now - last < RESUME_WINDOW
+                  and (limit is None or used <= limit) and same_net(share["last_ip"], ip))
+    if request.method == "GET" and not continuing:
         cur = db().execute(
-            "UPDATE shares SET downloads = downloads + 1, last_download = ? "
-            "WHERE token = ? AND (max_downloads IS NULL OR downloads < max_downloads)", (now, token))
+            "UPDATE shares SET downloads = downloads + 1, last_download = ?, last_ip = ? "
+            "WHERE token = ? AND (max_downloads IS NULL OR downloads < max_downloads)", (now, ip, token))
         if cur.rowcount == 0:
             return gone_page()
         log.info("share download link=%s… path=/%s by=%s ip=%s", token[:6], share["path"], owner["name"], ip)
-    elif not (available or resuming_ok):
+    elif not (available or continuing):
         return gone_page()
 
     if is_dir:
@@ -1339,6 +1580,7 @@ def api_transfer_info(token):
 
 @app.post("/api/u/<token>/start")
 def api_transfer_start(token):
+    request.max_content_length = 1024 * 1024   # список до 1000 файлов с длинными именами
     t = guest_transfer(token)
     secret = request.headers.get("X-Sender", "")
     if not 16 <= len(secret) <= 128:
@@ -1413,7 +1655,12 @@ def transfer_upload(t, uid: str) -> dict:
     return it
 
 
+def guest_busy():
+    return err("Too many uploads at once from your address", 429, retry_after=5)
+
+
 @app.put("/api/u/<token>/up/<uid>")
+@limit_concurrency(guest_uploads, guest_busy)
 def api_transfer_chunk(token, uid):
     t = guest_transfer(token)
     need_sender(t)
@@ -1513,6 +1760,7 @@ def count_transfer_download(t) -> None:
 
 
 @app.get("/t/<dl_token>/f/<path:name>")
+@limit_concurrency(public_downloads, busy_page)
 def transfer_download_file(dl_token, name):
     t, folder = transfer_by_dl(dl_token)
     if t is None:
@@ -1527,6 +1775,7 @@ def transfer_download_file(dl_token, name):
 
 
 @app.get("/t/<dl_token>/zip")
+@limit_concurrency(public_downloads, busy_page)
 def transfer_download_zip(dl_token):
     t, folder = transfer_by_dl(dl_token)
     if t is None:
@@ -1603,7 +1852,7 @@ def api_encryption_key():
     wait = limiter.begin(ip)
     if wait:
         raise HttpError(429, "Too many attempts, try again later", retry_after=wait)
-    with hash_slots:
+    with hash_slot():
         if not core.verify_password(str(json_body().get("password", "")), g.user["pw"]):
             raise HttpError(403, "The current password is wrong")
     limiter.success(ip)
