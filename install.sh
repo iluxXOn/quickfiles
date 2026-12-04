@@ -307,7 +307,7 @@ else
   systemctl daemon-reload
   systemctl enable --now quickfiles-update.path >/dev/null 2>&1 || warn "Не удалось включить quickfiles-update.path (см. systemctl status quickfiles-update.path)"
   python3 /usr/local/libexec/quickfiles-update "$PROJECT_DIR" status >/dev/null 2>&1 || true
-  ok "Администратор может проверить и установить обновление с GitHub: меню аккаунта → Обновить"
+  ok "Администратор может проверить и установить обновление с GitHub: меню аккаунта → Обновления"
   hint "Обновление ставится только по кнопке, само ничего не обновляется. Журнал: journalctl -u quickfiles-update"
 fi
 
@@ -392,6 +392,6 @@ $( [[ $PROFILES == *bot* ]] && printf '  Telegram-бот:    %shttps://t.me/%s%s
   Полезные команды (из ${PROJECT_DIR}):
     docker compose ps                 состояние
     docker compose logs -f            журнал
-    git pull && ./install.sh          обновить (или на сайте: меню аккаунта → Обновить)
+    git pull && ./install.sh          обновить (или на сайте: меню аккаунта → Обновления)
     python3 vaultctl.py passwd ${ADMIN:-admin}   сбросить пароль
 EOF
